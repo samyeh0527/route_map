@@ -4,8 +4,9 @@ import matplotlib.pyplot as plt
 import warnings
 import matplotlib as mpl
 import pandas as pd
-from PyQt5.QtWidgets import QApplication, QProgressDialog
+from PyQt5.QtWidgets import QApplication, QProgressDialog, QMessageBox
 from PyQt5.QtCore import Qt
+
 
 class PlotManager:
     """圖表管理器"""
@@ -18,7 +19,6 @@ class PlotManager:
         mpl.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'Arial Unicode MS']
         mpl.rcParams['axes.unicode_minus'] = False
         mpl.rcParams['font.family'] = 'sans-serif'
-        
         self.figure = figure
         self.data_list = []
         self.axes = {}
@@ -34,6 +34,7 @@ class PlotManager:
         self.figure.canvas.mpl_connect('button_press_event', self._on_plot_click)
         # 添加縮放事件處理
         self.figure.canvas.mpl_connect('scroll_event', self._on_scroll)
+        
         self.click_callback = None
         self.is_setting_start_point = False
         self.start_point_line = None
@@ -48,6 +49,14 @@ class PlotManager:
         self.track_point = None
         self.range_update_callback = None  # 添加新的回調屬性
         self.range_highlights = {}  # 存儲範圍高亮對象
+        self.is_dragging = False  # 初始化拖曳狀態
+        # 設定滑鼠事件 (點擊 & 拖曳)
+        self.figure.canvas.mpl_connect('button_press_event', self._FastDragPlot)
+        self.figure.canvas.mpl_connect('motion_notify_event', self._FastDragPlot)
+        self.figure.canvas.mpl_connect('button_release_event', self._FastDragPlot)
+        #透過函式參數傳入
+        self.combo_selection = None
+        self._just_set_start_point = False
 
     def create_plots(self, highlight_index=None, highlight_range=None):
         """創建圖表，支持高亮顯示"""
@@ -58,8 +67,9 @@ class PlotManager:
                 return
             
             # 清除起點設定
-            self.clear_start_point()
-            
+            #self.clear_start_point()
+            for ax in self.axes.values():
+                ax.clear()
             # 清除分段範圍相關設定
             if hasattr(self, 'current_checked_items'):
                 self.current_checked_items = None
@@ -75,11 +85,20 @@ class PlotManager:
                 self.info_text = None
             
             for line in self.crosshair_lines:
-                line.remove()
+                try:
+                    if line is not None:
+                        line.remove()
+                except (NotImplementedError, ValueError):
+                    pass
             self.crosshair_lines = []
             
+            # 找到 create_plots 內部的這段迴圈並加上 try-except 保護
             for text_obj in self.value_texts:
-                text_obj.remove()
+                try:
+                    if text_obj is not None:
+                        text_obj.remove()
+                except (NotImplementedError, ValueError, AttributeError):
+                    pass  # 捕捉並忽略 Matplotlib 找不到 Artist 的錯誤
             self.value_texts = []
             
             # 清除圖表但保持起點資訊
@@ -151,16 +170,29 @@ class PlotManager:
             traceback.print_exc()
 
     def _plot_data(self, ax, column_name, title):
-        """繪製數據到指定的軸"""
+        """繪製數據到指定的軸（已優化：完美綁定多 CSV 原始檔案名稱至圖例）"""
         try:
-            # 如果沒有數據,清除標題plot_selected_ranges
-            if not self.data_list:
-                ax.set_title("")
+            if not self.data_list or all(df.empty for df in self.data_list):
+                print("沒有有效資料可繪圖")
                 return
                 
+            # 💡 核心新增：透過 PyQt5 全域尋找主視窗以獲取加載的真實 CSV 檔名清單
+            from PyQt5.QtWidgets import QApplication
+            from ui.map_viewer import MapViewer
+            main_win = None
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, MapViewer):
+                    main_win = widget
+                    break
+            
+            # 如果能找到主視窗且有加載多個檔案的紀錄，則提取檔名；否則使用預設格式
+            file_names = []
+            if main_win and hasattr(main_win, 'loaded_files') and main_win.loaded_files:
+                import os
+                file_names = [os.path.basename(path) for path, _ in main_win.loaded_files]
+
             for i, data in enumerate(self.data_list):
                 if column_name in data.columns:
-                    # 使用固定的列名作為標題
                     if column_name == 'G Speed':
                         plot_title = 'G Speed'
                     elif column_name == 'R Scale 1':
@@ -170,30 +202,26 @@ class PlotManager:
                     else:
                         plot_title = column_name
                     
-                    # 設置黑底白字的標題
                     ax.set_title(plot_title, 
                                fontsize=10, 
                                fontfamily='sans-serif',
                                loc='left',
                                pad=10,
-                               bbox=dict(
-                                   facecolor='black',
-                                   edgecolor='none',
-                                   pad=3.0,
-                                   alpha=1.0
-                               ),
+                               bbox=dict(facecolor='black', edgecolor='none', pad=3.0, alpha=1.0),
                                color='white')
+                    
+                    # 🎯 【精確填入位置 1】在全域合併模式下，將動態獲取的真實 CSV 檔名傳給 label
+                    line_label = file_names[i] if i < len(file_names) else f'數據集 {i+1}'
                     
                     ax.plot(data.index, data[column_name], 
                            color=self.colors[i % len(self.colors)],
-                           label=f'數據集 {i+1}')
+                           label=line_label)  # 👈 這裡填入 line_label 綁定檔名
                     
-                    # 設置軸標籤字體
                     ax.tick_params(axis='both', labelsize=8)
                     ax.grid(True, alpha=0.3)
-                    
-                    if len(self.data_list) > 1:
-                        ax.legend(fontsize=8)
+            
+            # 🎯 畫完所有線條後，強制開啟該座標軸的圖例顯示，讓檔名在右上角呈現
+            ax.legend(fontsize=8, loc='upper right')
             
         except Exception as e:
             print(f"繪製數據時出錯: {str(e)}")
@@ -279,7 +307,7 @@ class PlotManager:
             scatter = ax.scatter(x_data, y_data, c='blue', s=20)
             
             # 設置標題和標籤
-            ax.set_title('位置軌跡圖', fontsize=10)
+            ax.set_title('軌跡圖', fontsize=10)
             ax.set_xlabel(x_label, fontsize=9)
             ax.set_ylabel(y_label, fontsize=9)
             ax.grid(True)
@@ -328,16 +356,19 @@ class PlotManager:
                     plot_cache = self.cached_plots[i]
                     # 清除高亮線
                     if 'highlight_line' in plot_cache and plot_cache['highlight_line']:
-                        plot_cache['highlight_line'].remove()
-                        plot_cache['highlight_line'] = None
+                        #plot_cache['highlight_line'].remove()
+                        #plot_cache['highlight_line'] = None
+                        plot_cache['highlight_line'].set_visible(False)
                     
                     # 清除高亮點
                     if 'highlight_point' in plot_cache and plot_cache['highlight_point']:
                         if isinstance(plot_cache['highlight_point'], (list, tuple)):
                             for artist in plot_cache['highlight_point']:
                                 artist.remove()
+                                plot_cache['highlight_point'].set_visible(False)
                         else:
                             plot_cache['highlight_point'].remove()
+                            plot_cache['highlight_point'].set_visible(False)
                         plot_cache['highlight_point'] = None
             
             # 強制更新畫布
@@ -406,132 +437,95 @@ class PlotManager:
         ax.yaxis.set_major_formatter(plt.FormatStrFormatter('%.4f'))
 
     def _on_plot_click(self, event):
-        if event.inaxes is None:
+        """處理主圖表點擊回調（已優化：採用 QTimer 延時解鎖，徹底阻斷滑鼠放開時的殘留抖動）"""
+        if event.inaxes is None or event.xdata is None:
             return
         
-        try:
-            if not self.data_list:
-                print("警告：沒有可用的數據")
-                return
-            
-            if hasattr(self, 'current_checked_items') and self.current_checked_items:
+        # --- 🛡️【安全防線：防震鎖啟用期間，拒絕任何事件污染】---
+        if getattr(self, '_just_set_start_point', False):
+            return
+
+        # --- 【核心攔截：在時序圖表上點擊設定起點】 ---
+        if getattr(self, 'is_setting_start_point', False):
+            try:
                 nearest_idx = int(round(event.xdata))
                 
-                # 找出點擊位置所屬的Run
-                clicked_run_info = None
-                for range_id, range_info in self.range_index_mapping.items():
-                    if range_info['start'] <= nearest_idx <= range_info['end']:
-                        clicked_run_info = {
-                            'run_id': range_id,
-                            'relative_idx': nearest_idx - range_info['start']
-                        }
+                from PyQt5.QtWidgets import QApplication
+                from ui.map_viewer import MapViewer
+                from PyQt5.QtCore import QTimer  # 引入定時器
+                
+                main_win = None
+                for widget in QApplication.topLevelWidgets():
+                    if isinstance(widget, MapViewer):
+                        main_win = widget
                         break
                 
-                if clicked_run_info is not None:
-                    relative_idx = clicked_run_info['relative_idx']
+                if main_win:
+                    print(f"\n[DEBUG][START POINT VIA PLOT] 成功在時序圖上選定起點位置，索引: {nearest_idx}")
                     
-                    # 正確的方式清除舊的數值標籤
-                    for ax in self.axes.values():
-                        # 找出需要移除的文字對象
-                        texts_to_remove = [text for text in ax.texts if hasattr(text, 'is_value_label')]
-                        # 逐個移除文字對象
-                        for text in texts_to_remove:
-                            text.remove()
+                    # 1. 強制啟動防震狀態鎖
+                    self._just_set_start_point = True
                     
-                    # 其餘代碼保持不變
-                    run_count = len(self.range_highlights)
-                    vertical_spacing = 0.15
+                    # 執行設定起點
+                    self.set_start_point(nearest_idx, main_win.track_ax, main_win.track_canvas)
                     
-                    updates = []
-                    for i, (range_id, range_obj) in enumerate(self.range_highlights.items()):
-                        vertical_position = 0.95 - (i * vertical_spacing)
-                        range_info = self.range_index_mapping[range_id]
-                        original_idx = range_info['original_start'] + relative_idx
+                    # 2. 立即將任何潛在的拖曳旗標歸零
+                    self.is_dragging = False
+                    
+                    # 3. 傳入當前 ax 釋放 Matplotlib 焦點鎖
+                    try:
+                        event.canvas.release_mouse(event.inaxes)
+                        print("[DEBUG][DRAG FIX] 已成功對 Canvas 呼叫 release_mouse(ax) 解鎖。")
+                    except Exception as e_release:
+                        print(f"[DEBUG][DRAG FIX] 呼叫 release_mouse 失敗: {e_release}")
+                    
+                    # 4. UI 狀態重置
+                    main_win.is_setting_start_point = False
+                    main_win.set_start_button.setText("設定起點")
+                    self.is_setting_start_point = False
+                    
+                    # 5. 刷新畫布
+                    self.figure.canvas.draw_idle()
+                    print("[DEBUG][DRAG FIX] --- 起點邏輯安全退出，QTimer 防震保護啟動 ---")
+                    
+                    # ====== ✨【核心優化點：半秒鐘後自動解鎖】======
+                    # 讓防震鎖在後台維持 500 毫秒，這段期間內任何滑鼠移動、放開、抖動都會被完全過濾
+                    QTimer.singleShot(500, self._unlock_anti_shake)
+                    
+                    return  # 完美精確攔截
+                    
+            except Exception as e:
+                print(f"在趨勢圖上設定起點時出錯: {str(e)}")
+                self._just_set_start_point = False
+                return
+
+        # --- 【常規點擊連動邏輯】 ---
+        try:
+            nearest_idx = int(round(event.xdata))
+            print(f"[DEBUG][_on_plot_click] 觸發常規點擊更新，目前點擊索引: {nearest_idx}")
+            
+            # 清除舊的標記點並更新軌跡圖
+            self.update_track_point(nearest_idx, event.inaxes, event.canvas)
+            
+            if hasattr(self, 'discovered_ranges') and self.discovered_ranges:
+                for range_info in self.discovered_ranges:
+                    s_idx = range_info.get('start_index', range_info.get('start', 0))
+                    e_idx = range_info.get('end_index', range_info.get('end', 0))
+                    if s_idx <= nearest_idx <= e_idx:
+                        print(f"[DEBUG][_on_plot_click] 點擊落在範圍 {range_info.get('range_number')} 內")
                         
-                        if original_idx <= range_info['original_end']:
-                            for text in range_obj['labels']:
-                                # 找到對應的 item_data 以獲取自定義標籤
-                                item_data = next((item for item in self.current_checked_items 
-                                                if item['id'] == range_id), None)
-                                label_name = item_data.get('label', f'Run {range_id}') if item_data else f'Run {range_id}'
-                                
-                                if text.label_type == 'speed':
-                                    value = self.data_list[0]['G Speed'].iloc[original_idx]
-                                    text.set_text(f'{label_name}\n{value:.1f} km/h')
-                                    print(f"[_on_plot_click] 更新速度標籤，value: {value}")
-                                    updates.append((self.axes['speed'], range_id, value, vertical_position))
-                                elif text.label_type == 'r_scale1':
-                                    value = self.data_list[0]['R Scale 1'].iloc[original_idx]
-                                    text.set_text(f'{label_name}\n{value:.2f}')
-                                    print(f"[_on_plot_click] 更新R Scale 1標籤，value: {value}")
-                                    updates.append((self.axes['r_scale1'], range_id, value, vertical_position))
-                                elif text.label_type == 'r_scale2':
-                                    value = self.data_list[0]['R Scale 2'].iloc[original_idx]
-                                    text.set_text(f'{label_name}\n{value:.2f}')
-                                    print(f"[_on_plot_click] 更新R Scale 2標籤，value: {value}")
-                                    updates.append((self.axes['r_scale2'], range_id, value, vertical_position))
-                                text.set_y(0.85)
-                    
-                    # 批量添加新的數值標籤
-                    for ax, range_id, value, vertical_position in updates:
-                        if isinstance(ax, str):
-                            ax = self.axes[ax]
-                        # 修改字體大小為7，並調整文字框的padding和間距
-                        value_text = ax.text(0.98, vertical_position,
-                                           f'Run {range_id}: {value:.2f}',
-                                           transform=ax.transAxes,
-                                           horizontalalignment='right',
-                                           verticalalignment='top',
-                                           fontsize=7,  # 縮小字體
-                                           zorder=float('inf'),
-                                           bbox=dict(facecolor='white',
-                                                   edgecolor='black',
-                                                   alpha=0.8,
-                                                   pad=0.2,  # 減小padding
-                                                   boxstyle='round,pad=0.3'))  # 減小文字框邊距
-                        value_text.is_value_label = True
-                        
-                        # 調整垂直間距，避免重疊
-                        vertical_spacing = 0.08  # 減小垂直間距
-                    
-                    # 一次性更新所有圖表
-                    self._update_all_plots_with_reset_index(nearest_idx)
-                    
-                    # 觸發回調
-                    if self.click_callback:
-                        self.click_callback(nearest_idx)
-                    
-                    # 最後才重繪圖表
-                    self.figure.canvas.draw()
-                
-            else:
-                # 使用原始數據的處理邏輯（保持不變）
-                nearest_idx = int(round(event.xdata))
-                if 0 <= nearest_idx < len(self.data_list[0]):
-                    self._update_highlights(nearest_idx)
-                    
-                    for range_id, range_obj in self.range_highlights.items():
-                        for text in range_obj['labels']:
-                            if text.label_type == 'speed':
-                                value = self.data_list[0]['G Speed'].iloc[nearest_idx]
-                                text.set_text(f'Run {text.range_id}\n{value:.1f} km/h')
-                            elif text.label_type == 'r_scale1':
-                                value = self.data_list[0]['R Scale 1'].iloc[nearest_idx]
-                                text.set_text(f'Run {text.range_id}\n{value:.2f}')
-                            elif text.label_type == 'r_scale2':
-                                value = self.data_list[0]['R Scale 2'].iloc[nearest_idx]
-                                text.set_text(f'Run {text.range_id}\n{value:.2f}')
-                            text.set_y(0.85)
-                    
-                    if self.click_callback:
-                        self.click_callback(nearest_idx)
-                    
-                    self.figure.canvas.draw()
+            print(f"已更新軌跡圖上的點 class name _on_plot_clicked")
             
         except Exception as e:
             print(f"處理主圖表點擊回調時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
+
+    def _unlock_anti_shake(self):
+        """定時器專用回調：安全解除防震鎖"""
+        self._just_set_start_point = False
+        print("[DEBUG][QTimer] 500ms 隔離期滿，防震鎖已安全解鎖，圖表恢復自由常態。\n")
+
 
     def _update_main_plots_with_reset_index(self, index):
         """使用重設後的索引更新主圖表"""
@@ -540,7 +534,7 @@ class PlotManager:
                 return
             
             data = self.combined_track_data
-            
+            #print(f"[_update_main_plots_with_reset_index] combined track data : \n{data}")
             # 檢查索引是否在有效範圍內
             if index >= len(data):
                 print(f"警告：索引 {index} 超出範圍 (最大值: {len(data)-1})")
@@ -641,45 +635,62 @@ class PlotManager:
             traceback.print_exc()
 
     def _clear_all_highlights(self):
-        """清除所有高亮標記"""
+        """清除所有高亮標記（全面防禦防崩潰版本）"""
         try:
-            # 清除資訊文字
-            if self.info_text is not None:
-                self.info_text.remove()
+            # 1. 安全清除資訊文字
+            if hasattr(self, 'info_text') and self.info_text is not None:
+                try:
+                    self.info_text.remove()
+                except (NotImplementedError, ValueError, AttributeError):
+                    pass
                 self.info_text = None
             
-            # 清除十字虛線和標記點
-            for line in self.crosshair_lines:
-                line.remove()
-            self.crosshair_lines = []
+            # 2. 安全清除十字虛線和標記點 (crosshair_lines)
+            if hasattr(self, 'crosshair_lines') and self.crosshair_lines:
+                for line in self.crosshair_lines:
+                    try:
+                        if line is not None:
+                            line.remove()
+                    except (NotImplementedError, ValueError, AttributeError):
+                        pass  # 忽略已被 Matplotlib 釋放的物件
+                self.crosshair_lines = []
             
-            # 清除數值文字
-            for text_obj in self.value_texts:
-                text_obj.remove()
-            self.value_texts = []
-            
-            # 清除軌跡圖上的標示點
-            if hasattr(self, 'track_point') and self.track_point:
-                self.track_point.remove()
+            # 3. 安全清除數值文字標籤 (value_texts)
+            if hasattr(self, 'value_texts') and self.value_texts:
+                for text_obj in self.value_texts:
+                    try:
+                        if text_obj is not None:
+                            text_obj.remove()
+                    except (NotImplementedError, ValueError, AttributeError):
+                        pass
+                self.value_texts = []
+                
+            # 4. 安全清除位置軌跡圖上的點 (track_point)
+            if hasattr(self, 'track_point') and self.track_point is not None:
+                try:
+                    # 判斷如果是 list/tuple 則遍歷移除
+                    if isinstance(self.track_point, (list, tuple)):
+                        for tp in self.track_point:
+                            if tp is not None: tp.remove()
+                    else:
+                        self.track_point.remove()
+                except (NotImplementedError, ValueError, AttributeError):
+                    pass
                 self.track_point = None
-            
-            # 清除位置軌跡圖的十字線和標記點
-            if hasattr(self, 'position_crosshair_lines'):
+
+            # 5. 安全清除位置十字交叉線 (position_crosshair_lines)
+            if hasattr(self, 'position_crosshair_lines') and self.position_crosshair_lines:
                 for line in self.position_crosshair_lines:
-                    line.remove()
+                    try:
+                        if line is not None:
+                            line.remove()
+                    except (NotImplementedError, ValueError, AttributeError):
+                        pass
                 self.position_crosshair_lines = []
-            
-            if hasattr(self, 'position_highlight_point') and self.position_highlight_point:
-                self.position_highlight_point.remove()
-                self.position_highlight_point = None
-            
-            # 強制更新圖表
-            self.figure.canvas.draw_idle()
-            
+
         except Exception as e:
-            print(f"清除高亮標記時出錯: {str(e)}")
-            import traceback
-            traceback.print_exc()
+            # 即使外部有未預期的錯誤，也僅打印 debug 訊息，不中斷 PyQt 主線程點擊事件
+            print(f"[DEBUG] _clear_all_highlights 執行防禦性跳過: {str(e)}")
 
     def set_click_callback(self, callback):
         """設置點擊回調函數"""
@@ -785,10 +796,19 @@ class PlotManager:
             else:  # 縮小
                 scale_factor = base_scale
             
-            # 計算以滑鼠位置為中心的新範圍
+            x_range = x_max - x_min
+            y_range = y_max - y_min
+
+            # 限制最小範圍，避免過度縮小
+            min_x_range = 0.001
+            min_y_range = 0.001
+            if x_range * scale_factor < min_x_range:
+                return
+            if y_range * scale_factor < min_y_range:
+                return
+
             x_center = event.xdata
             y_center = event.ydata
-            
             # 計算新的範圍
             new_x_min = x_center - (x_center - x_min) * scale_factor
             new_x_max = x_center + (x_max - x_center) * scale_factor
@@ -806,73 +826,144 @@ class PlotManager:
             print(f"縮放處理時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
+    def _FastDragPlot(self, event):
+        """快速拖動圖表 (支援滑鼠點擊拖曳)（已優化：移除了會提早解鎖的舊代碼，改由 QTimer 控鎖）"""
+        try:
+            if event.inaxes is None:
+                return
 
+            ax = event.inaxes
+
+            from PyQt5.QtWidgets import QApplication
+            from ui.map_viewer import MapViewer
+            
+            main_win = None
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, MapViewer):
+                    main_win = widget
+                    break
+
+            is_setting = main_win and getattr(main_win, 'is_setting_start_point', False)
+
+            # --- 滑鼠按下 (開始拖曳) ---
+            if event.name == 'button_press_event' and event.button == 1:
+                if is_setting or getattr(self, '_just_set_start_point', False):
+                    return
+                self.is_dragging = True
+                self.x0, self.y0 = event.xdata, event.ydata
+                self.xlim0, self.ylim0 = ax.get_xlim(), ax.get_ylim()
+
+            # --- 滑鼠移動 (執行拖曳) ---
+            elif event.name == 'motion_notify_event' and getattr(self, "is_dragging", False):
+                if is_setting or getattr(self, '_just_set_start_point', False):
+                    self.is_dragging = False
+                    return
+                
+                if event.xdata is None or event.ydata is None:
+                    return
+                
+                dx = self.x0 - event.xdata
+                dy = self.y0 - event.ydata
+
+                ax.set_xlim(self.xlim0[0] + dx, self.xlim0[1] + dx)
+                ax.set_ylim(self.ylim0[0] + dy, self.ylim0[1] + dy)
+                self.figure.canvas.draw_idle()
+
+            # --- 滑鼠釋放 (停止拖曳) ---
+            elif event.name == 'button_release_event' and event.button == 1:
+                self.is_dragging = False
+                # 【優化】移除原本在這裡會提早將 _just_set_start_point 設為 False 的代碼
+                # 完全交由上方 _on_plot_click 的 QTimer 延時解鎖，確保安全
+
+        except Exception as e:
+            print(f"拖拉圖表時出錯: {str(e)}") 
+    
+    
     def enable_start_point_selection(self):
         """啟用起點選擇模式"""
         self.is_setting_start_point = True
         print("請在位置軌跡圖上選擇起點")
 
-    def set_start_point(self, index, track_ax, track_canvas):
-        """設定起點"""
+    def set_start_point(self, index, track_ax=None, track_canvas=None):
+        """
+        設定新的單圈起點位置（已精簡：全域統一為多檔/列表架構，移除非必要 DataFrame 盲抓）
+        """
         try:
-            # 確保 index 是整數類型
             index = int(index)
             
+            # 因為現在一定都是 list 結構，直接安全拿取第 1 筆檔案作為基準即可
+            if hasattr(self, 'data_list') and isinstance(self.data_list, list) and len(self.data_list) > 0:
+                data = self.data_list[0]
+            else:
+                print("[set_start_point] 錯誤：找不到任何已載入的數據列表，取消設定起點。")
+                return
+
+            if index < 0 or index >= len(data):
+                print(f"[set_start_point] 錯誤：選定的索引 {index} 超出資料範圍 (0 - {len(data)-1})")
+                return
+
             # 儲存起點資訊
             self.start_point = index
             self.has_start_point_set = True
-            self.start_point_data = {'x': index}  # 確保存儲的也是整數
+            self.start_point_data = {'x': index}
             
-            # 獲取選中點的座標，處理不同的列名情況
-            data = self.data_list[0]  # 假設使用第一個數據集
             x_col = 'X' if 'X' in data.columns else 'Longitude'
             y_col = 'Y' if 'Y' in data.columns else 'Latitude'
-            
             x = data[x_col].iloc[index]
             y = data[y_col].iloc[index]
             
-            # 更新軌跡圖上的點
-            self.update_track_point(index, track_ax, track_canvas)
-            print(f"已更新軌跡圖上的點 clsaa name {self.update_track_point.__name__}")
-            # 清除舊的標記線
+            # 自動從主視窗補齊畫布元件參照
+            from PyQt5.QtWidgets import QApplication
+            from ui.map_viewer import MapViewer
+            main_win = None
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, MapViewer):
+                    main_win = widget
+                    break
+                    
+            if track_ax is None and main_win is not None:
+                track_ax = main_win.track_ax
+            if track_canvas is None and main_win is not None:
+                track_canvas = main_win.track_canvas
+
+            if track_ax is not None and track_canvas is not None:
+                self.update_track_point(index, track_ax, track_canvas)
+            
+            # 重新繪製起點線
             if hasattr(self, 'start_point_line') and self.start_point_line:
                 for line in self.start_point_line:
-                    line.remove()
-            
+                    try:
+                        if line is not None: line.remove()
+                    except (NotImplementedError, ValueError, AttributeError):
+                        pass
             self.start_point_line = []
             
-            # 為主圖表添加垂直線並更新顯示
-            for ax_name, ax in self.axes.items():
-                line = ax.axvline(x=index, color='green', linestyle='--', linewidth=2)
-                self.start_point_line.append(line)
-                ax.figure.canvas.draw()  # 更新每個主圖表
+            if self.axes:
+                for ax_name, ax_obj in self.axes.items():
+                    if ax_obj is not None:
+                        line = ax_obj.axvline(x=index, color='green', linestyle='--', linewidth=2)
+                        self.start_point_line.append(line)
+                self.figure.canvas.draw_idle()
             
-            # 計算1公分的數據單位長度
-            y_range = track_ax.get_ylim()[1] - track_ax.get_ylim()[0]
-            fig_height_inches = track_ax.figure.get_size_inches()[1]
-            one_cm_data_units = (y_range / (fig_height_inches * 2.54))  # 轉換1公分到數據單位
+            if track_ax is not None and track_canvas is not None:
+                try:
+                    y_range = track_ax.get_ylim()[1] - track_ax.get_ylim()[0]
+                    fig_height_inches = track_ax.figure.get_size_inches()[1]
+                    one_cm_data_units = (y_range / (fig_height_inches * 2.54))
+                    track_line = track_ax.plot([x, x], [y - one_cm_data_units, y + one_cm_data_units], 
+                                             color='green', linestyle='--', linewidth=2)[0]
+                    self.start_point_line.append(track_line)
+                    track_canvas.draw_idle()
+                except Exception as e_track:
+                    print(f"[set_start_point] 在軌跡圖上畫綠色標記線時跳過: {e_track}")
             
-            # 在軌跡圖上添加垂直線（向上下各延伸1公分）
-            track_line = track_ax.plot([x, x], 
-                                     [y - one_cm_data_units, y + one_cm_data_units],  # 從選取點向上下各延伸1公分
-                                     color='green',
-                                     linestyle='--',
-                                     linewidth=2)[0]
-            self.start_point_line.append(track_line)
-            
-            # 更新軌跡圖顯示
-            track_canvas.draw()
-            
-            # 呼叫 analyze_ranges 進行分析
-            analyze =self.analyze_ranges(index)
-            #print(analyze,"\n",type(analyze),"\n",len(analyze))  
-            print(f"起點已設定在索引: {index}")
+            # 呼叫並執行單圈探勘切割
+            self.analyze_ranges(index, self.data_list)
+            print(f"起點已成功設定在索引: {index}")
             
         except Exception as e:
             print(f"設定起點時出錯: {str(e)}")
-            import traceback
-            traceback.print_exc()
-
+    
     def _draw_start_point_line(self):
         """重新繪製起點標記線"""
         if not self.has_start_point_set or self.start_point_data is None:
@@ -915,7 +1006,12 @@ class PlotManager:
             # 清除起點線
             if hasattr(self, 'start_point_line') and self.start_point_line:
                 for line in self.start_point_line:
-                    line.remove()
+                    try:
+                        # 加上防禦：確保物件存在且未被提早清除
+                        if line is not None:
+                            line.remove()
+                    except (NotImplementedError, ValueError):
+                        pass  # 捕捉並忽略 Matplotlib 無法移除的底層錯誤
                 self.start_point_line = None
             
             # 重置起點相關變數
@@ -1077,7 +1173,10 @@ class PlotManager:
             if pd.isna(x_click) or pd.isna(y_click):
                 print("警告：無效的點擊座標")
                 return None
-            
+                    # 避免計算空的距離數組
+            if data[x_col].isna().all() or data[y_col].isna().all():
+                print("警告：所有座標數據為 NaN")
+                return None
             # 計算點擊位置到所有點的距離
             distances = np.sqrt(
                 (data[x_col] - x_click) ** 2 + 
@@ -1090,11 +1189,12 @@ class PlotManager:
                 return None
             
             # 找到最小距離的索引
-            nearest_idx = distances.idxmin()
-            
+            #nearest_idx = distances.idxmin()
+            nearest_idx = distances.idxmin() if not distances.empty else None
             # 如果使用的是重設索引的數據，直接返回索引
             return nearest_idx
             
+
         except Exception as e:
             print(f"查找最近點時出錯: {str(e)}")
             import traceback
@@ -1179,102 +1279,110 @@ class PlotManager:
         """設置範圍更新回調函數"""
         self.range_update_callback = callback
 
-    def analyze_ranges(self, start_index):
-        """分析數據範圍"""
+    def analyze_ranges(self, start_index, current_data=None):
+        """分析數據範圍（已修正：正式加入 current_data 接口，解決 positional arguments 數量不符崩潰）"""
         try:
             # 創建進度對話框
-            progress = QProgressDialog("分析數據範圍中...", None, 0, 0)
+            progress = QProgressDialog("多檔案單圈同步分析中...", None, 0, 0)
             progress.setWindowModality(Qt.WindowModal)
             progress.setWindowTitle("請稍候")
             progress.setCancelButton(None)
             progress.setMinimumDuration(0)
-            progress.setWindowFlags(
-                progress.windowFlags() & ~Qt.WindowCloseButtonHint
-            )
+            progress.setWindowFlags(progress.windowFlags() & ~Qt.WindowCloseButtonHint)
             progress.show()
-            
             QApplication.processEvents()
             
-            data = self.data_list[0]
-            data['Time'] = pd.to_datetime(data['Time'])
+            # 1. 統一將數據源整理為一個 DataFrame 列表，以便使用統一的邏輯進行遍歷
+            all_dfs = self.data_list if isinstance(self.data_list, list) else [self.data_list]
             
-            x_col = 'X' if 'X' in data.columns else 'Longitude'
-            y_col = 'Y' if 'Y' in data.columns else 'Latitude'
-            start_x = data[x_col].iloc[start_index]
-            start_y = data[y_col].iloc[start_index]
+            # 2. 以點擊指定的 start_index，從第一個檔案中提取基準起點的經緯度坐標
+            ref_data = all_dfs[0]
+            x_col_ref = 'X' if 'X' in ref_data.columns else 'Longitude'
+            y_col_ref = 'Y' if 'Y' in ref_data.columns else 'Latitude'
+            start_x = ref_data[x_col_ref].iloc[start_index]
+            start_y = ref_data[y_col_ref].iloc[start_index]
             
-            tolerance = 0.00015
-            
+            tolerance = 0.00004  # 座標容差 (約 4-5 公尺)
             ranges = []
-            current_range = 1
-            last_match_index = start_index
-            in_range = False
+            global_run_counter = 1  # 全域 Run 編號計數器，讓所有檔案的 Run 序號自然排下去
             
-            for i in range(start_index + 1, len(data)):
-                if i % 100 == 0:
-                    progress.setLabelText(f"分析數據範圍中...\n已處理: {i}/{len(data)} 筆數據")
-                    QApplication.processEvents()
+            print(f"\n[DEBUG MULTI-FILE RANGE] 基準起點坐標設為: ({start_x}, {start_y})")
+            
+            # 3. 核心改變：逐一對加載的每一個 CSV 檔案執行單圈切分
+            for file_idx, data in enumerate(all_dfs):
+                print(f"[DEBUG MULTI-FILE RANGE] 開始分析第 {file_idx + 1} 筆 CSV 檔案...")
                 
-                current_x = data[x_col].iloc[i]
-                current_y = data[y_col].iloc[i]
-                current_time = data['Time'].iloc[i]
+                # 確保時間欄位格式正確
+                data['Time'] = pd.to_datetime(data['Time'])
+                x_col = 'X' if 'X' in data.columns else 'Longitude'
+                y_col = 'Y' if 'Y' in data.columns else 'Latitude'
                 
-                x_match = abs(current_x - start_x) <= tolerance
-                y_match = abs(current_y - start_y) <= tolerance
+                last_match_index = None
+                in_range = False
                 
-                if x_match and y_match:
-                    if not in_range:
-                        time_diff = (current_time - data['Time'].iloc[last_match_index]).total_seconds()
-                        
-                        if time_diff >= 5:
-                            # 計算該範圍內的資料筆數
-                            data_count = i - last_match_index + 1
-                            
-                            print(f"\n找到範圍 {current_range}:")
-                            print(f"起點: 索引 {last_match_index}")
-                            print(f"  座標: ({data[x_col].iloc[last_match_index]}, {data[y_col].iloc[last_match_index]})")
-                            print(f"  時間: {data['Time'].iloc[last_match_index]}")
-                            print(f"終點: 索引 {i}")
-                            print(f"  座標: ({current_x}, {current_y})")
-                            print(f"  時間: {current_time}")
-                            print(f"資料筆數: {data_count}")
-                            
-                            hours = int(time_diff // 3600)
-                            minutes = int((time_diff % 3600) // 60)
-                            seconds = int(time_diff % 60)
-                            time_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-                            print(f"時間差: {time_str}")
-                            print("---")
-                            
-                            ranges.append({
-                                'range_number': current_range,
-                                'start_index': last_match_index,
-                                'end_index': i,
-                                'start_time': data['Time'].iloc[last_match_index],
-                                'end_time': current_time,
-                                'duration': time_diff,
-                                'duration_str': time_str,
-                                'data_count': data_count  # 新增資料筆數
-                            })
-                            
-                            current_range += 1
-                            last_match_index = i
-                            in_range = True
-                else:
-                    if in_range:
-                        in_range = False
+                # 遍歷當前檔案的每一筆數據點
+                for i in range(len(data)):
+                    if i % 200 == 0:
+                        progress.setLabelText(f"正在分析第 {file_idx + 1}/{len(all_dfs)} 筆檔案...\n已處理: {i}/{len(data)} 筆數據")
+                        QApplication.processEvents()
+                    
+                    current_x = data[x_col].iloc[i]
+                    current_y = data[y_col].iloc[i]
+                    current_time = data['Time'].iloc[i]
+                    
+                    # 計算當前位置是否通過設定的起點範圍
+                    x_match = abs(current_x - start_x) <= tolerance
+                    y_match = abs(current_y - start_y) <= tolerance
+                    
+                    if x_match and y_match:
+                        if not in_range:
+                            if last_match_index is not None:
+                                time_diff = (current_time - data['Time'].iloc[last_match_index]).total_seconds()
+                                
+                                # 時間鎖防禦：大於 5 秒才算完整的一圈，避免同一次通過起點時重複觸發
+                                if time_diff >= 5:
+                                    data_count = i - last_match_index + 1
+                                    
+                                    hours = int(time_diff // 3600)
+                                    minutes = int((time_diff % 3600) // 60)
+                                    seconds = int(time_diff % 60)
+                                    time_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+                                    
+                                    print(f"-> 檔案 {file_idx + 1} 內找到 Run {global_run_counter}: 索引 {last_match_index} 到 {i} (筆數: {data_count}, 時間: {time_str})")
+                                    
+                                    # 將單圈結果封裝，帶有 global_run_counter 與所屬的 file_index 標記
+                                    ranges.append({
+                                        'range_number': global_run_counter,
+                                        'start_index': last_match_index,
+                                        'end_index': i,
+                                        'start_time': data['Time'].iloc[last_match_index],
+                                        'end_time': current_time,
+                                        'duration': time_diff,
+                                        'duration_str': time_str,
+                                        'data_count': data_count,
+                                        'file_index': file_idx  # 紀錄此 Run 是屬於哪一個檔案
+                                    })
+                                    global_run_counter += 1
+                                    in_range = True
+                        last_match_index = i
+                    else:
+                        if in_range:
+                            in_range = False
             
             progress.close()
             
+            # 將最終所有檔案合併算出的單圈列表，傳回主視窗刷新 QListWidget 清單
             if self.range_update_callback:
                 self.range_update_callback(ranges)
-            
+                
+            # 將探勘結果暫存於記憶體，供常規點擊高亮判定使用
+            self.discovered_ranges = ranges
             return ranges
             
         except Exception as e:
             if 'progress' in locals():
                 progress.close()
-            print(f"分析範圍時出錯: {str(e)}")
+            print(f"分析多檔案範圍時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
             return []
@@ -1309,65 +1417,67 @@ class PlotManager:
             print(f"清除所有標記時出錯: {str(e)}")
 
     def highlight_range(self, start_index, end_index, range_id):
-        """在主圖表上高亮顯示指定Run"""
+        """在主圖表上高亮顯示指定Run（已修正：打勾瞬間自動精確反查多檔案檔名標籤，消滅無效警告）"""
         try:
-            # 檢查是否有 current_checked_items 並確保它不為 None
-            label_name = f'Run {range_id}'  # 預設標籤名稱
-            if hasattr(self, 'current_checked_items') and self.current_checked_items:
-                try:
-                    item_data = next((item for item in self.current_checked_items 
-                                    if item['id'] == range_id), None)
-                    if item_data and 'label' in item_data:
-                        label_name = item_data['label']
-                    print(f"[highlight_range] 找到對應的 item_data: {item_data}")
-                    print(f"[highlight_range] label_name: {label_name}")
-                except Exception as e:
-                    print(f"[highlight_range] 處理 item_data 時出錯: {str(e)}")
-            else:
-                print(f"[highlight_range] 警告：找不到或無效的 current_checked_items")
-                print(f"[highlight_range] 使用預設 label_name: {label_name}")
+            # 1. 獲取全域主視窗的檔案清單，用來提取 CSV 原始檔名
+            from PyQt5.QtWidgets import QApplication
+            from ui.map_viewer import MapViewer
+            main_win = None
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, MapViewer):
+                    main_win = widget
+                    break
             
-            # 原有的代碼...
+            file_names = []
+            if main_win and hasattr(main_win, 'loaded_files') and main_win.loaded_files:
+                import os
+                file_names = [os.path.basename(path) for path, _ in main_win.loaded_files]
+
+            # 2. 精確動態計算 label_name 標籤文字
+            label_name = f'Run {range_id}'  # 預設基礎名稱
+            
+            # 優先級 1：如果記憶體映射表存在，直接反查出它屬於第幾個 CSV 檔案
+            if hasattr(self, 'range_index_mapping') and range_id in self.range_index_mapping:
+                file_idx = self.range_index_mapping[range_id].get('file_index', 0)
+                if file_idx < len(file_names):
+                    label_name = f'Run {range_id} ({file_names[file_idx]})'
+                    
+            # 優先級 2：如果映射表還沒建立（例如刚載入），嘗試從當前勾選清單中尋找
+            elif hasattr(self, 'current_checked_items') and self.current_checked_items:
+                item_data = next((item for item in self.current_checked_items if item['id'] == range_id), None)
+                if item_data and 'label' in item_data:
+                    label_name = item_data['label']
+            
+            print(f"[highlight_range] 成功為單圈高亮配置精確標籤: {label_name}")
+            
+            # 以下維持您原本的黃色區塊繪製邏輯
             highlights = []
             text_labels = []
             colors = ['#FFD700', '#98FB98', '#87CEFA', '#DDA0DD', '#F08080']
             color = colors[range_id % len(colors)]
             
             if not self.axes:
-                print("[highlight_range] 錯誤：找不到圖表軸")
                 return
             
             for i, (ax_name, ax) in enumerate(self.axes.items()):
                 if ax is None:
-                    print(f"[highlight_range] 警告：軸 {ax_name} 為 None")
                     continue
                     
-                highlight = ax.axvspan(start_index, end_index, 
-                                     alpha=0.2, 
-                                     color=color,
-                                     zorder=1)
+                # 繪製黃色/彩色透明高亮背景
+                highlight = ax.axvspan(start_index, end_index, alpha=0.2, color=color, zorder=1)
                 highlights.append(highlight)
                 
+                # 配置文字標籤位置與黑框白底樣式
                 x_pos = end_index
                 y_pos = 0.85
-                
-                if i == 0:
-                    label_type = 'speed'
-                elif i == 1:
-                    label_type = 'r_scale1'
-                else:
-                    label_type = 'r_scale2'
+                label_type = 'speed' if i == 0 else ('r_scale1' if i == 1 else 'r_scale2')
 
-                print(f"[highlight_range] 添加標籤，軸 {i}，使用 label_name: {label_name}")
                 text = ax.text(x_pos, y_pos, 
-                             label_name,
+                             label_name,  # 👈 使用我們精確反查出的 line_label/label_name
                              horizontalalignment='right',
                              verticalalignment='top',
                              transform=ax.get_xaxis_transform(),
-                             bbox=dict(facecolor='white',
-                                     edgecolor=color,
-                                     alpha=0.8,
-                                     boxstyle='round,pad=0.5'),
+                             bbox=dict(facecolor='white', edgecolor=color, alpha=0.8, boxstyle='round,pad=0.5'),
                              fontsize=9,
                              zorder=5)
                 
@@ -1385,191 +1495,241 @@ class PlotManager:
             import traceback
             traceback.print_exc()
 
+
     def remove_range_highlight(self, range_id):
         """移除指定Run的高亮顯示"""
         try:
             if range_id in self.range_highlights:
-                # 移除所有子圖中的高亮
+                # 移除所有子圖中的高亮背景區塊
                 for highlight in self.range_highlights[range_id]['highlights']:
-                    highlight.remove()
+                    try:
+                        if highlight is not None:
+                            highlight.remove()
+                    except (NotImplementedError, ValueError):
+                        pass
                 # 移除所有文字標籤
                 for label in self.range_highlights[range_id]['labels']:
-                    label.remove()
+                    try:
+                        if label is not None:
+                            label.remove()
+                    except (NotImplementedError, ValueError):
+                        pass
                 del self.range_highlights[range_id]
                 
         except Exception as e:
             print(f"移除Run高亮時出錯: {str(e)}")
 
     def plot_selected_ranges(self, checked_items, full_data, axes, canvas, track_ax, track_canvas):
-        """繪製選中Run的圖表"""
+        """繪製選中 Run 的圖表（已徹底修正：顏色由 range_id 絕對綁定，確保雙邊線條顏色永久統一）"""
         try:
             self.current_checked_items = checked_items
             print(f"[plot_selected_ranges] current_checked_items: {self.current_checked_items}")
             
-            print("\n=== 重新編排索引後的Run詳細資料 ===")
-            
-            # 創建一個字典來存儲每個Run的索引映射
-            self.range_index_mapping = {}
-            current_index = 0
-            
-            # 為每個Run創建索引映射
-            for item_data in checked_items:
-                description = item_data['description']
-                range_id = item_data['id']
-                start_idx = int(description.split(',')[0].split(':')[1])
-                end_idx = int(description.split(',')[1].split(':')[1])
-                range_length = end_idx - start_idx + 1
-                
-                # 存儲該Run的索引範圍
-                self.range_index_mapping[range_id] = {
-                    'start': current_index,
-                    'end': current_index + range_length - 1,
-                    'original_start': start_idx,
-                    'original_end': end_idx
-                }
-                
-                print(f"\nRun {range_id}:")
-                print(f"原始索引範圍: {start_idx} 到 {end_idx}")
-                print(f"重設後索引範圍: {current_index} 到 {current_index + range_length - 1}")
-                print(f"資料筆數: {range_length}")
-                
-                current_index += range_length
+            print("\n=== 重新編排索引後的 Run 詳細資料 ===")
 
-            # 創建組合數據
-            self.combined_track_data = pd.DataFrame()
-            for item_data in checked_items:
-                range_id = item_data['id']
-                start_idx = int(item_data['description'].split(',')[0].split(':')[1])
-                end_idx = int(item_data['description'].split(',')[1].split(':')[1])
-                range_data = full_data.iloc[start_idx:end_idx+1].copy()
-                self.combined_track_data = pd.concat([self.combined_track_data, range_data], ignore_index=True)
+            # 1. 呼叫 extract_range_data 獲取切片數據列表
+            range_info_list = self.extract_range_data(checked_items, full_data)
+            
+            if not range_info_list:
+                print("[plot_selected_ranges] 錯誤：提取的單圈範圍數據為空")
+                return False
 
-            # 原有的圖表繪製代碼保持不變
             self.figure.clear()
-            
-            gs = self.figure.add_gridspec(3, 1, 
-                                        height_ratios=[1, 1, 1], 
-                                        hspace=0)
+            gs = self.figure.add_gridspec(3, 1, height_ratios=[1, 1, 1], hspace=0)
             
             self.axes = {
-                'speed': self.figure.add_subplot(gs[0, 0]),
-                'r_scale1': self.figure.add_subplot(gs[1, 0]),
-                'r_scale2': self.figure.add_subplot(gs[2, 0]),
+                'speed': self.figure.add_subplot(gs[0, 0]),     
+                'r_scale1': self.figure.add_subplot(gs[1, 0]),  
+                'r_scale2': self.figure.add_subplot(gs[2, 0]),  
             }
             
-            # 清除選中範圍的圖表
-            for i, ax in enumerate(axes):
+            for ax in axes:
                 ax.clear()
             
-            # 定義要繪製的列和對應的軸
             plot_config = {
-                'speed': ('G Speed', self.axes['speed']),
-                'r_scale1': ('R Scale 1', self.axes['r_scale1']),
-                'r_scale2': ('R Scale 2', self.axes['r_scale2'])
+                'speed': ('G Speed', self.axes['speed'], 0),
+                'r_scale1': ('R Scale 1', self.axes['r_scale1'], 1),
+                'r_scale2': ('R Scale 2', self.axes['r_scale2'], 2)
             }
             
-            # 為每個勾選的範圍繪製對應的圖表
-            for ax_name, (col_name, ax) in plot_config.items():
-                if col_name in full_data.columns:
-                    for item_data in checked_items:
-                        label_name = item_data.get('label', '')
-                        print(f"[plot_selected_ranges] 處理項目，label_name: {label_name}")
-                        description = item_data['description']
-                        range_id = item_data['id']
-                        # 獲取標籤名稱，如果沒有則使用預設的 Run {range_id}
-                        label_name = item_data.get('label', f'Run {range_id}')
-                        
-                        start_idx = int(description.split(',')[0].split(':')[1])
-                        end_idx = int(description.split(',')[1].split(':')[1])
-                        
-                        # 獲取該範圍的數據並重設索引
-                        range_data = full_data.iloc[start_idx:end_idx+1].copy()
-                        range_data.reset_index(drop=True, inplace=True)
-                        
-                        # 在主圖表上繪製（使用重設後的索引和自定義標籤）
-                        ax.plot(range_data.index, 
-                               range_data[col_name], 
-                               '-', 
-                               linewidth=1, 
-                               label=label_name)
-                        
-                        # 在選中範圍的圖表上繪製（使用相同的重設索引和自定義標籤）
-                        selected_ax = axes[list(plot_config.keys()).index(ax_name)]
-                        line = selected_ax.plot(
-                            range_data.index,
-                            range_data[col_name],
-                            '-',
-                            linewidth=1,
-                            label=label_name
-                        )[0]
-                        print(f"[plot_selected_ranges] 添加選中範圍的線，label_name: {label_name}")
-                    # 設置主圖表屬性
-                    ax.set_title(col_name, 
-                               fontsize=7,
-                               fontfamily='sans-serif',
-                               loc='left',  # 確保標題靠左
-                               pad=10,
-                               bbox=dict(
-                                   facecolor='black',
-                                   edgecolor='none',
-                                   pad=3.0,
-                                   alpha=1.0
-                               ),
-                               color='white')
-                    ax.grid(True, alpha=0.3)
-                    ax.tick_params(axis='both', labelsize=8)
-                    if len(checked_items) > 1:
-                        ax.legend(fontsize=8, loc='upper left')  # 將圖例設置在左上角
-                    
-                    # 設置選中範圍圖表的屬性
-                    selected_ax = axes[list(plot_config.keys()).index(ax_name)]
-                    selected_ax.set_title(col_name, 
-                                        fontsize=10, 
-                                        loc='left',  # 確保標題靠左
-                                        pad=10)
-                    selected_ax.grid(True)
-                    selected_ax.set_xlabel('索引')
-                    selected_ax.set_ylabel(col_name)
-                    if len(checked_items) > 1:
-                        selected_ax.legend(loc='upper left')  # 將圖例設置在左上角
+            # 獲取主視窗檔案清單以提取真實檔名
+            from PyQt5.QtWidgets import QApplication
+            from ui.map_viewer import MapViewer
+            main_win = None
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, MapViewer):
+                    main_win = widget
+                    break
             
-            # 調整布局並更新圖表
+            file_names = []
+            if main_win and hasattr(main_win, 'loaded_files') and main_win.loaded_files:
+                import os
+                file_names = [os.path.basename(path) for path, _ in main_win.loaded_files]
+            
+            # 3. 核心動態多軌繪製邏輯
+            for ax_name, (col_name, ax, ax_idx) in plot_config.items():
+                for index, range_df in enumerate(range_info_list):
+                    if col_name in range_df.columns:
+                        item_data = checked_items[index]
+                        range_id = item_data['id']
+                        
+                        # 記憶體反查原始檔名
+                        file_idx = 0
+                        if hasattr(self, 'range_index_mapping') and range_id in self.range_index_mapping:
+                            file_idx = self.range_index_mapping[range_id].get('file_index', 0)
+                        
+                        origin_file_name = file_names[file_idx] if file_idx < len(file_names) else f"檔案 {file_idx + 1}"
+                        line_label = f"Run {range_id} ({origin_file_name})"
+                        
+                        # ✨【顏色統一修正點 1】線條顏色由 range_id 決定，不再受勾選項目先後順序影響
+                        line_color = self.colors[(range_id - 1) % len(self.colors)]
+                        
+                        # 3a. 繪製主圖表線條
+                        ax.plot(range_df.index, range_df[col_name], '-', linewidth=1, color=line_color, label=line_label)
+
+                        # 3b. 同步更新輔助子圖表軸
+                        if ax_idx < len(axes):
+                            axes[ax_idx].plot(range_df.index, range_df[col_name], '-', linewidth=1, color=line_color, label=line_label)
+                    else:
+                        print(f"[plot_selected_ranges] 提示：Run {checked_items[index]['id']} 缺少 {col_name} 欄位，跳過線條繪製")
+
+                # 圖表外觀美化
+                ax.set_title(col_name, 
+                           fontsize=10,
+                           fontfamily='sans-serif',
+                           loc='left',
+                           pad=10,
+                           bbox=dict(facecolor='black', edgecolor='none', pad=3.0, alpha=1.0),
+                           color='white')
+                ax.grid(True, alpha=0.3)
+                ax.tick_params(axis='both', labelsize=8)
+                ax.legend(fontsize=8, loc='upper left')
+                
+                # 設定選中範圍子圖表的外部屬性
+                selected_ax = axes[ax_idx]
+                selected_ax.set_title(col_name, fontsize=10, loc='left', pad=10)
+                selected_ax.grid(True)
+                selected_ax.set_xlabel('索引')
+                selected_ax.set_ylabel(col_name)
+                selected_ax.legend(loc='upper left', fontsize=8)
+            
             self.figure.tight_layout()
             canvas.figure.tight_layout()
             self.figure.canvas.draw()
             canvas.draw()
             
-            # 繪製軌跡圖
-            self.plot_track_for_ranges(checked_items, full_data, track_ax, track_canvas)
+            # 7. 呼叫多色重疊軌跡直繪方法
+            self.plot_track_for_ranges_direct(range_info_list, checked_items, track_ax, track_canvas)
             
-            print("\n=== Run資料輸出完成 ===")
+            print("\n=== 多檔案多單圈時序圖表與軌跡重疊渲染完成 ===")
             return True
             
         except Exception as e:
-            print(f"繪製選中Run時出錯: {str(e)}")
+            print(f"繪製選中 Run 時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
             return False
-
-    def plot_track_for_ranges(self, checked_items, full_data, track_ax, track_canvas):
-        """繪製軌跡圖"""
+        
+    def plot_track_for_ranges_direct(self, range_info_list, checked_items, track_ax, track_canvas):
+        """
+        直接為選中的多個單圈範圍繪製重疊的位置軌跡圖。
+        （已徹底修正：加入 X/Y 與 Longitude/Latitude 欄位動態適應，根除多檔經緯度錯位變垂直線 Bug）
+        """
         try:
+            if not track_ax or not track_canvas:
+                print("[plot_track_for_ranges_direct] 警告：軌跡畫布元件不存在，跳過繪製")
+                return
+            
+            # 1. 先清空原本的地圖/軌跡圖軸
             track_ax.clear()
             
-            # 確定座標列名
-            x_col = 'X' if 'X' in full_data.columns else 'Longitude'
-            y_col = 'Y' if 'Y' in full_data.columns else 'Latitude'
+            print("[plot_track_for_ranges_direct] 開始繪製多單圈重疊軌跡...")
             
-            # 創建一個新的 DataFrame 來存儲第一個選中Run的數據
-            combined_data = pd.DataFrame()
+            # 2. 迭代繪製每個單圈的位置軌跡
+            for index, range_df in enumerate(range_info_list):
+                item_data = checked_items[index]
+                range_id = item_data['id']
+                label_name = item_data.get('label', f'Run {range_id}')
+                
+                # ✨【核心修正：動態相容欄位偵測，避免數據讀空變直線】
+                x_col = None
+                y_col = None
+                
+                if 'Longitude' in range_df.columns and 'Latitude' in range_df.columns:
+                    x_col = 'Longitude'
+                    y_col = 'Latitude'
+                elif 'X' in range_df.columns and 'Y' in range_df.columns:
+                    x_col = 'X'
+                    y_col = 'Y'
+                
+                # 如果能成功抓到座標欄位
+                if x_col and y_col:
+                    track_color = self.colors[(range_id - 1) % len(self.colors)]
+                    
+                    # 提取不含缺失值的有效座標
+                    valid_data = range_df[[x_col, y_col]].dropna()
+                    
+                    if not valid_data.empty:
+                        # 繪製單圈軌跡線
+                        track_ax.plot(
+                            valid_data[x_col], 
+                            valid_data[y_col], 
+                            '-', 
+                            linewidth=2, 
+                            color=track_color, 
+                            label=label_name
+                        )
+                        
+                        # 標註該圈的起點（用圓點標示）
+                        track_ax.scatter(
+                            valid_data[x_col].iloc[0], 
+                            valid_data[y_col].iloc[0], 
+                            color=track_color, 
+                            marker='o', 
+                            s=40, 
+                            zorder=5
+                        )
+                        print(f"-> 成功繪製 Run {range_id} 軌跡，使用欄位: {x_col}/{y_col}, 點數: {len(valid_data)}")
+                    else:
+                        print(f"[plot_track_for_ranges_direct] 警告：Run {range_id} 座標數據為空，無法繪製")
+                else:
+                    print(f"[plot_track_for_ranges_direct] 錯誤：Run {range_id} 結構中找不到任何 'X/Y' 或 'Longitude/Latitude' 欄位！欄位清單為: {list(range_df.columns)}")
             
-            # 反轉列表順序，使第一個選中的Run顯示在最上層
-            #reversed_items = list(reversed(checked_items))
-            reversed_items = list((checked_items))
-            # 繪製每個選中Run的軌跡
-            for index, item_data in enumerate(reversed_items):
+            # 3. 圖表美化、比例尺對齊與標籤
+            track_ax.set_title("選定單圈 - 重疊軌跡對比", fontsize=10, pad=10)
+            track_ax.set_xlabel("經度 / X 軸")
+            track_ax.set_ylabel("緯度 / Y 軸")
+            track_ax.grid(True, alpha=0.4)
+            
+            # 強制維持地理 1:1 比例，防止地圖變形
+            track_ax.set_aspect('equal', adjustable='datalim')
+            
+            # 如果有多個 Run 則顯示圖例
+            if len(range_info_list) > 1:
+                track_ax.legend(loc='best', fontsize=9)
+            
+            # 4. 刷新畫布
+            track_canvas.draw()
+            print("[plot_track_for_ranges_direct] 重疊軌跡圖更新成功！")
+            
+        except Exception as e:
+            print(f"[plot_track_for_ranges_direct] 繪製多圈軌跡時發生錯誤: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            
+    def extract_range_data(self, checked_items, full_data):
+        """從全域數據中提取選定的範圍數據（已徹底修正：優化局部變數作用域，徹底根除 UnboundLocalError 崩潰）"""
+        try:
+            print(f"[DEBUG] [extract_range_data] 開始提取數據，checked_items 數量: {len(checked_items)}")
+            
+            extracted_dfs = []
+            self.range_index_mapping = {}  
+            
+            for index, item_data in enumerate(checked_items):
                 description = item_data['description']
                 range_id = item_data['id']
+                
+                # 解析起止索引
                 indices = {}
                 for pair in description.split(','):
                     key, value = pair.split(':')
@@ -1578,35 +1738,126 @@ class PlotManager:
                 start_idx = indices['start_index']
                 end_idx = indices['end_index']
                 
-                # 獲取該Run的數據並重設索引
-                range_data = full_data.iloc[start_idx:end_idx+1].copy()
-                range_data.reset_index(drop=True, inplace=True)
+                # ✨【全域兜底防線】先給定預設的檔案索引與數據源，防止變數未賦值
+                file_idx = 0
+                source_df = None
                 
-                # 只保存第一個選中Run的數據用於索引
-                if index == len(reversed_items) - 1:  # 第一個選中的Run
-                    combined_data = range_data
+                # --- 精確動態路由邏輯 ---
+                if isinstance(full_data, list):
+                    # 優先級 1：如果項目元數據中自帶 file_index，直接採用
+                    if 'file_index' in item_data:
+                        file_idx = int(item_data['file_index'])
+                        print(f"[ROUTE 1] Run {range_id} 透過 item_data 直讀 file_index: {file_idx}")
+                        
+                    # 優先級 2：從歷史探勘暫存的發現列表中反查
+                    elif hasattr(self, 'discovered_ranges') and self.discovered_ranges:
+                        found_in_discovered = False
+                        for r in self.discovered_ranges:
+                            if r.get('range_number') == range_id:
+                                file_idx = r.get('file_index', 0)
+                                found_in_discovered = True
+                                print(f"[ROUTE 2] Run {range_id} 透過 discovered_ranges 反查 file_index: {file_idx}")
+                                break
+                        
+                        # 優先級 3：如果歷史清單找不到，嘗試從記憶體對齊映射表中反查
+                        if not found_in_discovered and hasattr(self, 'range_index_mapping') and range_id in self.range_index_mapping:
+                            file_idx = self.range_index_mapping[range_id].get('file_index', 0)
+                            print(f"[ROUTE 3] Run {range_id} 透過 range_index_mapping 反查 file_index: {file_idx}")
+                    
+                    # 優先級 4：終極兜底防禦 ── 若上述手段皆宣告失敗，使用 range_id 循環取餘數
+                    else:
+                        file_idx = (range_id - 1) % len(full_data)
+                        print(f"[ROUTE 4] Run {range_id} 觸發餘數盲猜兜底 file_index: {file_idx}")
+                    
+                    # 🛡️ 確保安全，限制計算出來的 file_idx 絕對不會超出 full_data 列表的合法邊界
+                    file_idx = max(0, min(file_idx, len(full_data) - 1))
+                    source_df = full_data[file_idx]
+                else:
+                    # 說明目前只有單一筆 DataFrame 檔案
+                    source_df = full_data
+                    file_idx = 0
                 
-                # 使用重設後的索引繪製軌跡
-                x_data = range_data[x_col]
-                y_data = range_data[y_col]
-                # 設置zorder，確保第一個選中的Run在最上層
+                # 終極安全防線：防範 source_df 依舊為 None 的極端狀況
+                if source_df is None:
+                    print(f"[extract_range_data] 嚴重錯誤：無法建立有效的 source_df，跳過 Run {range_id}")
+                    continue
+                    
+                # 確保 start_idx 与 end_idx 在當前 source_df 的安全範圍內
+                start_idx = max(0, min(start_idx, len(source_df) - 1))
+                end_idx = max(start_idx, min(end_idx, len(source_df) - 1))
+                
+                # 安全切片提取
+                range_df = source_df.iloc[start_idx:end_idx + 1].copy()
+                range_df.reset_index(drop=True, inplace=True)
+                
+                # 保存原始索引映射關係，供點擊連動還原絕對座標
+                self.range_index_mapping[range_id] = {
+                    'original_start': start_idx,
+                    'original_end': end_idx,
+                    'file_index': file_idx
+                }
+                
+                extracted_dfs.append(range_df)
+            
+            print(f"[DEBUG] 成功提取 {len(extracted_dfs)} 組單圈數據集")
+            return extracted_dfs
+            
+        except Exception as e:
+            print(f"提取範圍數據時出錯: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            return []
+
+
+
+    def plot_track_for_ranges(self, checked_items, full_data, track_ax, track_canvas):
+        """繪製多單圈重疊軌跡圖（完美支援多數據集對比）"""
+        try:
+            track_ax.clear()
+            
+            # 首先提取所有選中 Run 的獨立 DataFrame 列表
+            # 此時 range_data_list 的長度會與勾選的範圍數量完全一致！
+            range_data_list = self.extract_range_data(checked_items, full_data)
+            
+            if not range_data_list:
+                print("[plot_track_for_ranges] 警告：無有效切片數據可供繪製")
+                return
+                
+            # 遍歷提取出來的每一組數據集並分層繪製（疊圖）
+            for index, item_data in enumerate(checked_items):
+                if index >= len(range_data_list):
+                    break
+                    
+                range_id = item_data['id']
+                range_df = range_data_list[index]
+                
+                # 自動偵測經緯度欄位名稱
+                x_col = 'X' if 'X' in range_df.columns else 'Longitude'
+                y_col = 'Y' if 'Y' in range_df.columns else 'Latitude'
+                
+                x_data = range_df[x_col]
+                y_data = range_df[y_col]
+                
+                # 分層繪製各組數據，並貼上對應的標籤
                 zorder = index + 1
                 track_ax.plot(x_data, y_data, label=f'Run {range_id}', zorder=zorder)
+                print(f"-> 已成功繪製數據集: Run {range_id}，總點數: {len(range_df)}")
             
-            # 存儲第一個選中Run的數據供後續使用
-            self.combined_track_data = combined_data
+            # 核心緩存：保存第一組被選中的 Run 作為點擊對齊的主參照物
+            self.combined_track_data = range_data_list[0]
             
-            # 設置軌跡圖屬性
-            track_ax.set_title('位置軌跡圖')
+            # 重新配置圖表外觀與圖例
+            track_ax.set_title('位置軌跡圖 (單圈重製對比)')
             track_ax.legend()
             track_ax.grid(True)
             track_ax.set_aspect('equal', adjustable='datalim')
             
-            # 更新軌跡圖
+            # 刷新畫布
             track_canvas.draw()
+            print("=== 多數據集單圈重製圖表更新成功 ===")
             
         except Exception as e:
-            print(f"繪製軌跡圖時出錯: {str(e)}")
+            print(f"繪製多單圈軌跡圖時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
 
@@ -1656,3 +1907,126 @@ class PlotManager:
             print(f"更新圖表數值時出錯: {str(e)}")
             import traceback
             traceback.print_exc()
+
+    def apply_dsp_filter(self, filter_type="WMA", window_size=10):
+        """
+        全域統一 DSP 數位訊號處理路由控制中心
+        支援多檔案 List[DataFrame] 架構，計算後自動同步刷新雙邊畫布
+        
+        參數:
+            filter_type (str): 濾波器類型，支援 "WMA" (加權移動平均), "EMA" (指數移動平均)
+            window_size (int): 濾波階數 / 滑動視窗大小
+        """
+        # 1. 基礎安全防禦
+        if not self.data_list:
+            msg_box = QMessageBox()
+            msg_box.setIcon(QMessageBox.Warning)
+            msg_box.setWindowTitle("警告")
+            msg_box.setText("目前沒有已載入的數據，無法進行 DSP 濾波運算。")
+            msg_box.setStandardButtons(QMessageBox.Ok)
+            msg_box.exec_()
+            return
+
+        # 2. 還原原始數據防線：若視窗大小設為 0 或 1，視為不濾波，直接重新渲染原始圖表
+        if window_size <= 1:
+            print(f"[DSP] 偵測到參數 <= 1，主動恢復顯示原始未濾波數據。")
+            self.create_plots()
+            self._sync_main_win_track()
+            return
+
+        try:
+            print(f"\n[DSP RUNNER] 啟動數位訊號處理核心 ─── 類型: {filter_type}, 階數: {window_size}")
+            target_columns = ['R Scale 1', 'R Scale 2']  # 指定需要被低通平滑濾波的高頻噪訊欄位
+
+            # 3. 自動遍歷目前記憶體中所有的 CSV 數據集 (List 結構)
+            for file_idx, df in enumerate(self.data_list):
+                if df is None or df.empty:
+                    continue
+                
+                # 建立一個臨時儲存經濾波處理後的新 DataFrame 容器
+                # 為了避免各欄位濾波長度縮減退化，在迴圈內動態對齊
+                min_offset = 0
+                temp_filtered_series = {}
+
+                for scale in target_columns:
+                    if scale in df.columns:
+                        series = df[scale].to_numpy()
+                        
+                        # ========================================================
+                        # 核心分流分組路由 1：加權移動平均 (WMA)
+                        # ========================================================
+                        if filter_type == "WMA":
+                            weights = np.arange(1, window_size + 1)
+                            weights_sum = weights.sum()
+                            # 離散摺積運算
+                            filtered_values = np.convolve(series, weights[::-1], mode='valid') / weights_sum
+                            offset = len(df) - len(filtered_values)
+                            min_offset = max(min_offset, offset)
+                            temp_filtered_series[scale] = filtered_values
+
+                        # ========================================================
+                        # 核心分流分組路由 2：指數移動平均 (EMA) -> 反應速度快、無縫相容
+                        # ========================================================
+                        elif filter_type == "EMA":
+                            # 利用 Pandas 內建高度優化的 ewm (Exponential Weighted Moving) 進行無損計算
+                            # span=window_size 代表等效滑動視窗大小
+                            filtered_values = df[scale].ewm(span=window_size, adjust=False).mean().to_numpy()
+                            # EMA 特性為原長度輸出，因此不產生邊緣縮減對齊偏移 (offset=0)
+                            temp_filtered_series[scale] = filtered_values
+                            
+                        # ========================================================
+                        # (未來可擴充位置)：例如 Savitzky-Golay (SG) 濾波或卡爾曼濾波
+                        # ========================================================
+                        # elif filter_type == "SG":
+                        #     from scipy.signal import savgol_filter
+                        #     temp_filtered_series[scale] = savgol_filter(series, window_length=window_size, polyorder=2)
+
+                # 4. 資料長度與時間軸硬性裁剪對齊 (防止多檔案長度退化導致繪圖崩潰)
+                if temp_filtered_series:
+                    # 根據計算得出的最大 offset 進行 iloc 裁切
+                    aligned_df = df.iloc[min_offset:].copy()
+                    
+                    # 將各演算法算好的平滑陣列，精確寫入對齊後的 DataFrame 中
+                    for scale, values in temp_filtered_series.items():
+                        # 如果演算法有縮減長度（如 WMA），values 的長度理應完美等於 len(aligned_df)
+                        # 如果演算法是原長度（如 EMA），我們需要對 values 進行對應切片以貼合 aligned_df
+                        if len(values) == len(df):
+                            aligned_df[scale] = values[min_offset:]
+                        else:
+                            aligned_df[scale] = values
+                    
+                    # 重設相對索引，確保點擊高亮、雙畫布絕對索引同步機制不脫節
+                    aligned_df.reset_index(drop=True, inplace=True)
+                    
+                    # 覆蓋寫回全域資料列表
+                    self.data_list[file_idx] = aligned_df
+                    print(f"[DSP] 第 {file_idx + 1} 筆 CSV 檔案【{filter_type}】濾波與索引重對齊完成。")
+
+            # 5. 數據清洗完畢，強制觸發畫布重新渲染
+            self.figure.clear()
+            self.create_plots()  # 重刷 3x1 主時序圖
+            self._sync_main_win_track()  # 重刷底部位置地圖
+            
+            print(f"[DSP SUCCESS] 全模組數據已成功切換為 {filter_type} 平滑曲線並重新渲染畫布。\n")
+
+        except Exception as e:
+            print(f"[DSP ROUTER ERROR] 濾波執行分支失敗: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _sync_main_win_track(self):
+        """內部輔助方法：自動向外尋找主視窗並重繪地圖軌跡"""
+        from PyQt5.QtWidgets import QApplication
+        from ui.map_viewer import MapViewer
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, MapViewer):
+                widget.plot_track_mulit()
+                break
+    def set_combo_selection(self, selection):
+        self.combo_selection = selection
+           
+    def Debug_csv(self,data,name):
+        df = pd.DataFrame(data)
+        df.to_csv(f'{name}.csv', index=False, encoding='utf-8-sig')
+    
+    
