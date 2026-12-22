@@ -1,8 +1,8 @@
 # Route Map — Vehicle Telemetry & Lap Analysis Viewer
 
-**Route Map (`路線圖檢視器`)** is a desktop application built with **PyQt5**, **Matplotlib**, **Pandas**, and **NumPy** for visualizing and analyzing vehicle telemetry data — specifically height sensors (`R Scale 1`, `R Scale 2`), GPS speed (`G Speed`), and 2D route trajectories (`Longitude`/`Latitude` or `X`/`Y`). It supports multi-file comparison, automatic lap detection, multi-lap overlay analysis, bidirectional chart interaction, and lossless DSP filtering (WMA / EMA).
+**Route Map (`路線圖檢視器`)** is a desktop application built with **PyQt5**, **Matplotlib**, **Pandas**, and **NumPy** for visualizing and analyzing vehicle telemetry data — specifically height sensors (`R Scale 1`, `R Scale 2`), GPS speed (`G Speed`), and 2D route trajectories (`Longitude`/`Latitude` or `X`/`Y`). It supports multi-file comparison, automatic lap detection, multi-lap overlay analysis, bidirectional chart interaction, lossless DSP filtering & **SeriesDecomp high/low-frequency separation** (`WMA` / `EMA` / `SeriesDecomp`), and **single-lap baseline learning → 2D anomaly residual heatmaps** (`DLinear` / optional PyTorch `iTransformer` + `RevIN`).
 
-> 這是顯示數據高度（`R Scale 1`）、高度 2（`R Scale 2`）、速度（`G Speed`）與 2D 軌跡圖的遙測視覺化分析應用程式，支援多檔載入、自動單圈探勘、多單圈重疊對比與數位濾波（WMA / EMA），用於分析行駛路線並判斷特定區段是否需要調整。
+> 這是顯示數據高度（`R Scale 1`）、高度 2（`R Scale 2`）、速度（`G Speed`）與 2D 軌跡圖的遙測視覺化分析應用程式，支援多檔載入、自動單圈探勘、多單圈重疊對比、數位濾波與 **SeriesDecomp 高低頻分離**（車身姿態 Trend vs 路面震動 Seasonal），以及**單圈基準學習 → 2D 軌跡異常殘差熱圖**（自動標出需調校的異常彎道與熱點），用於分析行駛路線並判斷特定區段是否需要調整。
 
 ### Screenshots
 
@@ -42,23 +42,26 @@ route_map_git/
 ├── core/                           # Pure data & algorithm layer (no PyQt/Matplotlib dependency)
 │   ├── __init__.py
 │   ├── csv_loader.py               # Safe CSV reader (utf-8-sig/utf-8/gbk) & coordinate column detection
-│   ├── dsp_filter.py               # WMA & EMA digital signal filters (non-destructive)
+│   ├── dsp_filter.py               # WMA, EMA & SeriesDecomp (Trend/Seasonal high/low-freq split)
 │   ├── lap_analyzer.py             # NumPy vectorized lap detection (LapRange) & multi-file slicing
-│   └── telemetry_store.py          # Single Source of Truth (raw/active datasets, start point, laps)
+│   ├── lap_anomaly_detector.py     # Single-lap baseline learner (NumPy DLinear / PyTorch iTransformer + RevIN) & hotspot extractor
+│   └── telemetry_store.py          # Single Source of Truth (raw/active datasets, start point, laps, anomaly state)
 ├── plot/                           # Decoupled Matplotlib visualization engines (emit Qt signals)
 │   ├── __init__.py
-│   ├── timeseries_plot.py          # 3×1 time-series canvas (G Speed, R Scale 1, R Scale 2) + zoom/pan/anti-shake
-│   └── track_plot.py               # 2D spatial trajectory canvas + nearest-point click sync + Home reset
+│   ├── timeseries_plot.py          # 3×1 / 5×1 time-series canvas (normal, SeriesDecomp split, anomaly prediction overlay)
+│   └── track_plot.py               # 2D trajectory canvas + residual heatmap (LineCollection + colorbar + hotspots) + click sync
 ├── ui/                             # PyQt5 GUI layer (window layout, dialogs, signal coordination)
 │   ├── __init__.py
-│   ├── map_viewer.py               # Main window coordinator (toolbar, 3×1 plot, lap list, 2D track)
+│   ├── map_viewer.py               # Main window coordinator (toolbar, time-series plot, lap list, 2D track)
 │   ├── file_manager_dialog.py      # Multi-CSV review, delete, and merge confirmation dialog
-│   ├── dsp_dialog.py               # DSP filter type (WMA/EMA) & window size (0–100) dialog
+│   ├── dsp_dialog.py               # DSP filter (WMA/EMA) & SeriesDecomp (Split/Trend/Seasonal) dialog
+│   ├── anomaly_dialog.py           # Single-lap baseline learning config & clickable Top-Hotspot diagnostics dialog
 │   └── overlay_widget.py           # Semi-transparent mouse-pass-through loading overlay
-├── tests/                          # Automated unit & PyQt5 offscreen integration tests
+├── tests/                          # Automated unit & PyQt5 offscreen integration tests (26 tests)
 │   ├── __init__.py
 │   ├── test_dsp_filter.py
 │   ├── test_lap_analyzer.py
+│   ├── test_lap_anomaly_detector.py
 │   ├── test_telemetry_store.py
 │   └── test_ui_integration.py
 ├── RIMS_20210214_085959_121.csv    # Sample RIMS telemetry log (8,959 rows)
@@ -72,18 +75,20 @@ route_map_git/
 ```mermaid
 flowchart TD
     Main["main.py (Entry Point)"] --> UI["ui/map_viewer.py (MapViewer Coordinator)"]
-    UI --> Dialogs["ui/file_manager_dialog.py, dsp_dialog.py, overlay_widget.py"]
-    UI --> TSPlot["plot/timeseries_plot.py (3x1 TimeSeriesPlot)"]
-    UI --> TrackPlot["plot/track_plot.py (2D TrackPlot)"]
+    UI --> Dialogs["ui/file_manager_dialog.py, dsp_dialog.py, anomaly_dialog.py, overlay_widget.py"]
+    UI --> TSPlot["plot/timeseries_plot.py (3x1 / 5x1 TimeSeriesPlot)"]
+    UI --> TrackPlot["plot/track_plot.py (2D TrackPlot & Anomaly Heatmap)"]
     UI --> Store["core/telemetry_store.py (TelemetryStore)"]
     TSPlot -. "Qt Signals: point_clicked, start_point_picked" .-> UI
     TrackPlot -. "Qt Signals: point_clicked, start_point_picked" .-> UI
     TSPlot --> Store
     TrackPlot --> Store
-    Store --> DSP["core/dsp_filter.py (WMA / EMA)"]
+    Store --> DSP["core/dsp_filter.py (WMA / EMA / SeriesDecomp)"]
     Store --> Lap["core/lap_analyzer.py (Vectorized Lap Detection)"]
+    Store --> Anom["core/lap_anomaly_detector.py (DLinear / iTransformer + RevIN)"]
     UI --> Loader["core/csv_loader.py (Safe CSV Loader)"]
     Lap --> Loader
+    Anom --> Loader
     TrackPlot --> Loader
 ```
 
@@ -100,23 +105,26 @@ flowchart LR
     C --> D["TelemetryStore.set_files()<br/>Save raw_datasets & active_datasets"]
     D --> E["Dual-Canvas Render<br/>3x1 TimeSeriesPlot + 2D TrackPlot"]
 
-    E --> F["Optional: DSP Filter<br/>WMA / EMA on R Scale 1 & 2<br/>(from raw_datasets)"]
+    E --> F["Optional: DSP & SeriesDecomp<br/>WMA / EMA / Trend+Seasonal (5x1)<br/>(from raw_datasets)"]
     F --> E
 
     E --> G["Set Start Point<br/>Click either canvas<br/>(500ms anti-shake lock)"]
     G --> H["analyze_laps()<br/>Spatial tol <= 0.00004<br/>Time lock >= 5s"]
     H --> I["Check Laps in List<br/>Highlight spans on TimeSeries"]
     I --> J["Draw / Reset Laps<br/>extract_lap_slices() by file_index<br/>Overlay multi-lap plots"]
+    H --> L["Anomaly Heatmap<br/>Train DLinear / iTransformer on Baseline Lap<br/>Calibrate sigma & score Target Lap"]
+    L --> M["2D Residual Heatmap + Top Hotspots<br/>3x1 Actual vs Predicted + Click Sync"]
     J --> K["Click Sync / Zoom / Pan<br/>or Reset to Raw (Update Chart)"]
 ```
 
 ### Key Pipeline Stages
 
 1. **Multi-File Ingestion**: `read_csv_safe()` attempts `utf-8-sig`, `utf-8`, and `gbk` encodings in order. `FileManagerDialog` lets you remove unwanted files before merging into `TelemetryStore`.
-2. **Immutable Raw State**: `TelemetryStore` keeps untouched copies in `raw_datasets` alongside `active_datasets`. Any DSP filter recalculates directly from `raw_datasets` so repeated filtering never degrades or double-truncates data.
-3. **Bidirectional Interactive Sync**: Clicking any point on the 3×1 time-series plot or the 2D track plot emits a Qt signal to `MapViewer`, which highlights the matching index and values simultaneously across both canvases.
+2. **Immutable Raw State & Zero-Phase SeriesDecomp**: `TelemetryStore` keeps untouched copies in `raw_datasets` alongside `active_datasets`. Any DSP filter (`WMA`, `EMA`, or `SeriesDecomp`) recalculates directly from `raw_datasets` so repeated filtering never degrades data. `SeriesDecomp` uses edge-replicated symmetric moving averages to split `R Scale 1 / 2` into lossless `Trend` (body pitch/attitude) + `Seasonal` (road bumps/vibration) with zero phase lag and zero length truncation.
+3. **Bidirectional Interactive Sync**: Clicking any point on the time-series plot or the 2D track plot emits a Qt signal to `MapViewer`, which highlights the matching index and values simultaneously across both canvases.
 4. **Vectorized Lap Detection**: After choosing a start point on either canvas, `analyze_laps()` uses NumPy boolean masking (`|x - start_x| <= 0.00004` and `|y - start_y| <= 0.00004`, ~4–5 m in GPS degrees) and a minimum lap duration lock (`>= 5.0` seconds) to segment laps across all loaded CSVs.
 5. **Multi-File Lap Slicing & Overlay**: Checked laps are routed back to their exact source `file_index`, sliced, index-reset to `0`, and overlaid in consistent colors across both the time-series charts and 2D track map.
+6. **Single-Lap Baseline Learning & 2D Anomaly Residual Heatmap**: `analyze_lap_anomaly()` builds strictly causal physics features (speed, height 1/2, acceleration, height rates, pitch difference, and track curvature), trains a baseline forecaster (`DLinear` in pure NumPy with `SeriesDecomp` + `RevIN` + Huber IRLS, or optional PyTorch `iTransformer`) on a chosen reference lap, calibrates an unbiased residual scale using a purged tail split (`embargo = horizon`), scores the target lap in $\sigma$, renders an `RdYlGn_r` 2D track heatmap with numbered Top Hotspots, and overlays dashed baseline predictions on the 3×1 time-series plot.
 
 ---
 
@@ -190,25 +198,38 @@ Dependencies in [`requirements.txt`](requirements.txt):
      - **Left-click**: Snaps to the nearest trajectory point and syncs the crosshair on the 3×1 time-series plot.
      - **Side Toolbars**: Left side provides **`Zoom`**, **`Back`**, **`Forward`**; right side provides **`Home`** (resets zoom/aspect) and **`Pan`**.
 
-3. **Apply DSP Filtering — `濾波`**
-   - Click **`濾波`** (top-right) to open the **DSP Filter (`數位濾波配置 (DSP)`)** dialog.
-   - Choose a filter type:
-     - **Weighted Moving Average (`WMA`)**: Linearly weighted convolution smoothing on `R Scale 1` & `R Scale 2` with automatic index alignment.
+3. **Apply DSP Filtering & SeriesDecomp High/Low-Frequency Separation — `濾波`**
+   - Click **`濾波`** (top-right) to open the **DSP Filter & Decomposition (`數位濾波與高低頻分離 (DSP)`)** dialog.
+   - Choose a mode:
+     - **Weighted Moving Average (`WMA`)**: Linearly weighted convolution smoothing on `R Scale 1` & `R Scale 2` with automatic tail alignment.
      - **Exponential Moving Average (`EMA`)**: Exponentially weighted smoothing (`ewm(span=N, adjust=False)`) preserving original length.
+     - **`SeriesDecomp` High/Low-Frequency Split (`DECOMP_SPLIT`)**: Zero-phase, zero-truncation symmetric decomposition (`Trend + Seasonal == Original`). Automatically expands the time-series canvas to a **5×1 layout** showing `G Speed`, `R Scale 1 [Trend]` (with faint raw overlay), `R Scale 1 [Seasonal]` (with `y = 0` baseline), `R Scale 2 [Trend]`, and `R Scale 2 [Seasonal]`.
+     - **`SeriesDecomp` Low-Frequency Trend (`DECOMP_TREND`)**: Replaces `R Scale 1` & `R Scale 2` with smooth body attitude / pitch trend in the standard 3×1 view.
+     - **`SeriesDecomp` High-Frequency Vibration (`DECOMP_SEASONAL`)**: Replaces `R Scale 1` & `R Scale 2` with zero-centered road roughness / chatter residuals in the standard 3×1 view.
    - Select **Window Size (`0`–`100`)** and click **`套用濾波`**.
-   - To **restore raw unfiltered data**, set Window Size to **`0`** or **`1`** and apply (or click **`更新圖表`**).
+   - To **restore raw unfiltered data** (and return to 3×1 view), set Window Size to **`0`** or **`1`** and apply (or click **`更新圖表`**).
 
 4. **Set Start Point & Detect Laps — `設定起點`**
    - Click **`設定起點`** to enter start-point picking mode.
-   - Click the desired start/finish line location on **either** the 3×1 time-series chart **or** the 2D track map.
+   - Click the desired start/finish line location on **either** the time-series chart **or** the 2D track map.
    - A green dashed marker is placed on both canvases, and all detected laps across all loaded files appear in the **bottom-left lap list** (`Run1, 時間 HH:MM:SS`, `Run2, ...`).
 
 5. **Highlight & Overlay Laps — `繪製單圈與重製單圈`**
    - Check one or more laps in the bottom-left list to preview colored span highlights on the time-series plot.
    - Click **`繪製單圈與重製單圈`** to slice the checked laps (aligned from index `0`) and overlay their telemetry curves and 2D trajectories side-by-side.
 
-6. **Reset to Full Raw View — `更新圖表`**
-   - Click **`更新圖表`** at any time to clear start points, lap selections, and DSP filters, restoring the full unfiltered multi-file view.
+6. **Single-Lap Baseline Learning & 2D Anomaly Residual Heatmap — `異常熱圖`**
+   - After detecting laps via **`設定起點`**, click **`異常熱圖`** on the top toolbar.
+   - Choose a **Baseline Lap** (defaults to the fastest valid lap) and a **Target Lap** to evaluate.
+   - Select the model backend:
+     - **`DLinear` (Pure NumPy, default)**: Ultra-fast CPU training/inference with `SeriesDecomp`, `RevIN`, and Huber IRLS — no PyTorch required.
+     - **`iTransformer` (PyTorch, optional)**: Cross-variate self-attention model (available automatically if `torch` is installed).
+   - Select the target channel (`ALL` combined RMS z-score, or `R Scale 1` / `R Scale 2` / `G Speed`), tune `Look-Back` (default `12`), `Horizon` (default `5`), `Threshold (σ)` (default `2.5`), and `RevIN` (recommended ON to absorb preload/session height offsets), then click **`執行基準學習與繪製熱圖`**.
+   - Inspect the color-coded **2D track heatmap** (green = matches baseline, yellow→red = anomalous corners) with `#1`–`#5` hotspot markers, the **3×1 dashed baseline predictions & shaded anomaly spans**, and click any row in the **Top Hotspots** list to jump directly to that corner on both plots.
+   - Click **`結束熱圖檢視`** (or **`更新圖表`**) to remove the colorbar and return to the standard view.
+
+7. **Reset to Full Raw View — `更新圖表`**
+   - Click **`更新圖表`** at any time to clear start points, lap selections, anomaly heatmaps, and DSP filters, restoring the full unfiltered multi-file view.
 
 ---
 
@@ -227,7 +248,7 @@ pip install pyinstaller
 Run from the repository root (`d:\route_map_git`):
 
 ```powershell
-pyinstaller --onefile --windowed --noconsole --icon=icon/002.ico --add-data "icon/002.ico;icon" --name route_map main.py
+pyinstaller --onefile --windowed --noconsole --icon=icon/002.ico --add-data "icon/002.ico;icon" --exclude-module torch --name route_map main.py
 ```
 
 - `--onefile`: Bundles everything into a single `dist/route_map.exe`. (Omit `--onefile` for a faster-starting folder build in `dist/route_map/`.)
@@ -235,6 +256,7 @@ pyinstaller --onefile --windowed --noconsole --icon=icon/002.ico --add-data "ico
 - `--icon=icon/002.ico`: Sets the `.exe` file icon.
 - `--add-data "icon/002.ico;icon"`: Embeds the window icon into `_MEIPASS/icon/002.ico` so `ui/map_viewer.py` (`_resolve_icon_path()`) loads it properly at runtime.
   - *Note*: On Windows, `--add-data` uses `;` as the separator (`SRC;DEST`). On macOS/Linux, use `:` (`icon/002.ico:icon`).
+- `--exclude-module torch`: Recommended if PyTorch is installed in your dev environment — keeps the `.exe` compact (~70 MB instead of 1 GB+). All core features including `SeriesDecomp` and `DLinear` anomaly heatmaps run in pure NumPy without PyTorch.
 
 The compiled executable will be generated at:
 
@@ -285,7 +307,7 @@ pause
 
 ## Running Tests
 
-Run the full unit and PyQt5 offscreen integration test suite (16 tests):
+Run the full unit and PyQt5 offscreen integration test suite (26 tests):
 
 ```bash
 python -m unittest discover -s tests -v
