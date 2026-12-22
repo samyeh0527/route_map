@@ -9,6 +9,7 @@ import pandas as pd
 
 from core.dsp_filter import filter_datasets
 from core.lap_analyzer import LapRange, analyze_laps, extract_lap_slices
+from core.lap_anomaly_detector import LapAnomalyResult, analyze_lap_anomaly
 
 
 class TelemetryStore:
@@ -29,6 +30,7 @@ class TelemetryStore:
 
         self.current_filter_type: str = "WMA"
         self.current_filter_window: int = 0
+        self.anomaly_result: Optional[LapAnomalyResult] = None
 
     @property
     def has_data(self) -> bool:
@@ -37,6 +39,10 @@ class TelemetryStore:
     @property
     def is_lap_mode(self) -> bool:
         return bool(self.selected_lap_dfs)
+
+    @property
+    def is_anomaly_mode(self) -> bool:
+        return self.anomaly_result is not None
 
     def set_files(self, loaded_files: Sequence[Tuple[str, pd.DataFrame]]) -> None:
         """設定新載入的 (路徑, DataFrame) 清單並重置所有衍生態。"""
@@ -48,6 +54,7 @@ class TelemetryStore:
         self.current_filter_window = 0
         self.clear_start_point()
         self.exit_lap_mode()
+        self.exit_anomaly_mode()
 
     def reset_to_raw(self) -> None:
         """恢復為原始未濾波資料並清除單圈與起點狀態。"""
@@ -55,6 +62,7 @@ class TelemetryStore:
         self.current_filter_window = 0
         self.clear_start_point()
         self.exit_lap_mode()
+        self.exit_anomaly_mode()
 
     def apply_filter(self, filter_type: str, window_size: int) -> List[pd.DataFrame]:
         """以 raw_datasets 為基準套用 DSP 濾波（window_size <= 1 時無損還原）。"""
@@ -66,6 +74,7 @@ class TelemetryStore:
             window_size=window_size,
         )
         self.exit_lap_mode()
+        self.exit_anomaly_mode()
         return self.active_datasets
 
     def set_start_point(
@@ -87,6 +96,7 @@ class TelemetryStore:
     def clear_start_point(self) -> None:
         self.start_point_index = None
         self.discovered_laps = []
+        self.exit_anomaly_mode()
 
     def enter_lap_mode(self, checked_items: Sequence[Dict[str, object]]) -> List[pd.DataFrame]:
         """切入單圈對比模式，切片提取所選單圈並建立絕對索引映射。"""
@@ -99,6 +109,7 @@ class TelemetryStore:
         )
         if not dfs:
             return []
+        self.exit_anomaly_mode()
         self.selected_items = items_list
         self.selected_lap_dfs = dfs
         self.range_index_mapping = mapping
@@ -108,6 +119,75 @@ class TelemetryStore:
         self.selected_items = []
         self.selected_lap_dfs = []
         self.range_index_mapping = {}
+
+    def exit_anomaly_mode(self) -> None:
+        self.anomaly_result = None
+
+    def get_lap_by_id(self, run_id: int) -> Optional[LapRange]:
+        for lap in self.discovered_laps:
+            if lap.range_number == run_id:
+                return lap
+        return None
+
+    def get_lap_slice(self, run_id: int) -> Optional[pd.DataFrame]:
+        """依據單圈編號自 active_datasets 切片提取該單圈 DataFrame。"""
+        lap = self.get_lap_by_id(run_id)
+        if lap is None or not (0 <= lap.file_index < len(self.active_datasets)):
+            return None
+        source_df = self.active_datasets[lap.file_index]
+        if source_df is None or source_df.empty:
+            return None
+        start = max(0, min(lap.start_index, len(source_df) - 1))
+        end = max(start, min(lap.end_index, len(source_df) - 1))
+        sliced = source_df.iloc[start : end + 1].copy()
+        sliced.reset_index(drop=True, inplace=True)
+        return sliced
+
+    def suggest_default_lap_pair(self) -> Optional[Tuple[int, int]]:
+        """建議預設的 (基準單圈ID, 評估單圈ID)：優先選取最快有效單圈作為基準。"""
+        if not self.discovered_laps:
+            return None
+        valid_laps = [lap for lap in self.discovered_laps if lap.duration >= 15.0]
+        pool = valid_laps if valid_laps else list(self.discovered_laps)
+        fastest = min(pool, key=lambda lap: lap.duration)
+        baseline_id = fastest.range_number
+        other = next((lap.range_number for lap in self.discovered_laps if lap.range_number != baseline_id), baseline_id)
+        return (baseline_id, other)
+
+    def run_lap_anomaly_analysis(
+        self,
+        baseline_run_id: int,
+        target_run_id: int,
+        model_type: str = "dlinear",
+        target_channel: str = "ALL",
+        look_back: int = 12,
+        horizon: int = 5,
+        use_revin: bool = True,
+        threshold_sigma: float = 2.5,
+    ) -> LapAnomalyResult:
+        """執行單圈基準學習與殘差異常偵測，並切換至異常熱圖狀態。"""
+        baseline_df = self.get_lap_slice(baseline_run_id)
+        target_df = self.get_lap_slice(target_run_id)
+        if baseline_df is None or target_df is None:
+            raise ValueError("無法提取指定的基準單圈或評估單圈資料")
+
+        result = analyze_lap_anomaly(
+            baseline_df=baseline_df,
+            target_df=target_df,
+            baseline_run_id=baseline_run_id,
+            baseline_label=self.get_run_label(baseline_run_id),
+            target_run_id=target_run_id,
+            target_label=self.get_run_label(target_run_id),
+            model_type=model_type,
+            target_channel=target_channel,
+            look_back=look_back,
+            horizon=horizon,
+            use_revin=use_revin,
+            threshold_sigma=threshold_sigma,
+        )
+        self.exit_lap_mode()
+        self.anomaly_result = result
+        return result
 
     def get_file_name(self, file_idx: int) -> str:
         if 0 <= file_idx < len(self.file_names):
