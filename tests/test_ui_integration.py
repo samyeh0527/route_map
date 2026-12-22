@@ -142,6 +142,49 @@ class TestMapViewerIntegration(unittest.TestCase):
         self.viewer.apply_dsp_filter("WMA", 0)
         pd.testing.assert_frame_equal(self.viewer.store.active_datasets[0], self.df1)
 
+    def test_anomaly_heatmap_workflow_and_bidirectional_sync(self):
+        # 建立含 2 圈的長資料，並在第二圈注入高度異常
+        df = _make_sample_df(n=201, n_laps=2, offset_x=0.0, speed_base=80.0)
+        df.loc[145:155, "R Scale 1"] -= 30.0
+        self.viewer.confirm_merge_files([("track.csv", df)])
+
+        # 設定起點完成單圈探勘
+        self.viewer._on_start_point_picked(0)
+        self.assertGreaterEqual(len(self.viewer.store.discovered_laps), 2)
+
+        # 開啟異常熱圖彈窗並執行基準學習
+        self.viewer.open_anomaly_dialog()
+        self.assertIsNotNone(self.viewer._anomaly_dialog)
+        params = self.viewer._anomaly_dialog.get_params()
+        params["baseline_run_id"] = 1
+        params["target_run_id"] = 2
+        params["model_type"] = "dlinear"
+        params["target_channel"] = "ALL"
+
+        self.viewer.run_anomaly_analysis(params)
+
+        self.assertTrue(self.viewer.store.is_anomaly_mode)
+        self.assertIsNotNone(self.viewer.track_plot.colorbar)
+        self.assertGreater(len(self.viewer.track_plot.ax.collections), 0)
+        self.assertGreater(self.viewer._anomaly_dialog.hotspot_list.count(), 0)
+
+        # 雙畫布連動：於異常熱圖模式下點擊軌跡點 -> 同步更新主時序圖與 track_ax
+        target_df = self.viewer.store.anomaly_result.target_df
+        tx = target_df["Longitude"].iloc[50]
+        ty = target_df["Latitude"].iloc[50]
+        track_evt = types.SimpleNamespace(
+            inaxes=self.viewer.track_ax, xdata=tx, ydata=ty, canvas=self.viewer.track_canvas, button=1, name="button_press_event"
+        )
+        self.viewer.track_plot._on_click(track_evt)
+        self.assertEqual(len(self.viewer.track_plot.track_points), 1)
+        self.assertIs(self.viewer.track_plot.track_points[0].axes, self.viewer.track_ax)
+        self.assertTrue(any("異常:" in txt.get_text() for txt in self.viewer.timeseries_plot.value_texts))
+
+        # 離開異常熱圖模式 -> 清除 colorbar 並恢復一般視圖
+        self.viewer.exit_anomaly_view()
+        self.assertFalse(self.viewer.store.is_anomaly_mode)
+        self.assertIsNone(self.viewer.track_plot.colorbar)
+
 
 if __name__ == "__main__":
     unittest.main()

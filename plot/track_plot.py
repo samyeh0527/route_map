@@ -6,6 +6,8 @@ import logging
 from typing import Dict, List, Optional
 
 import numpy as np
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from core.csv_loader import detect_coord_columns, get_coord_labels
@@ -32,6 +34,8 @@ class TrackPlot(QObject):
         self.track_points: List[object] = []
         self.start_point_marker: Optional[object] = None
         self.home_limits: Optional[Dict[str, object]] = None
+        self.colorbar: Optional[object] = None
+        self._base_ax_pos = None
 
         self.ax.set_title(" ", fontsize=8)
         self.ax.grid(True)
@@ -39,6 +43,21 @@ class TrackPlot(QObject):
         self.figure.tight_layout()
 
         self.canvas.mpl_connect("button_press_event", self._on_click)
+
+    def _remove_colorbar(self) -> None:
+        """安全移除熱圖色條並還原主軌跡軸佈局，避免反覆切換造成畫布縮水。"""
+        if self.colorbar is not None:
+            try:
+                self.colorbar.remove()
+            except Exception as exc:
+                logger.debug("移除熱圖 colorbar 失敗: %s", exc)
+            self.colorbar = None
+        if self._base_ax_pos is not None:
+            try:
+                self.ax.set_position(self._base_ax_pos)
+            except Exception:
+                pass
+            self._base_ax_pos = None
 
     def set_start_point_mode(self, enabled: bool) -> None:
         self.is_setting_start_point = enabled
@@ -61,6 +80,7 @@ class TrackPlot(QObject):
 
     def render_datasets(self) -> None:
         """繪製所有活躍遙測檔案的 2D 空間軌跡。"""
+        self._remove_colorbar()
         self.ax.clear()
         self.track_points = []
         self.start_point_marker = None
@@ -113,8 +133,122 @@ class TrackPlot(QObject):
         self._save_home_limits()
         self.canvas.draw()
 
+    def render_anomaly_heatmap(self) -> bool:
+        """繪製單圈基準學習後的 2D 軌跡異常殘差熱圖（LineCollection + 色條 + Top 熱點標記）。"""
+        self._remove_colorbar()
+        self.ax.clear()
+        self.track_points = []
+        self.start_point_marker = None
+
+        result = self.store.anomaly_result
+        if result is None:
+            self.canvas.draw()
+            return False
+
+        df = result.target_df
+        coords = detect_coord_columns(df)
+        if coords is None:
+            self.ax.set_title("無有效座標欄位可繪製異常熱圖", fontsize=9)
+            self.canvas.draw()
+            return False
+
+        x_col, y_col = coords
+        valid_mask = df[x_col].notna() & df[y_col].notna()
+        valid_df = df.loc[valid_mask]
+        valid_scores = result.scores[valid_mask.to_numpy()]
+
+        if len(valid_df) < 2:
+            self.ax.set_title("軌跡點數不足，無法繪製異常熱圖", fontsize=9)
+            self.canvas.draw()
+            return False
+
+        xs = valid_df[x_col].to_numpy(dtype=float)
+        ys = valid_df[y_col].to_numpy(dtype=float)
+        points = np.column_stack([xs, ys]).reshape(-1, 1, 2)
+        segments = np.concatenate([points[:-1], points[1:]], axis=1)
+        seg_scores = 0.5 * (valid_scores[:-1] + valid_scores[1:])
+
+        vmax = max(
+            result.threshold_sigma * 1.8,
+            float(np.percentile(seg_scores, 98)) if len(seg_scores) else 1.0,
+            1.0,
+        )
+
+        # 記錄未加色條前的座標軸位置，離開熱圖模式時精準還原
+        self._base_ax_pos = self.ax.get_position().frozen()
+
+        # 淡灰底線提升亮黃色段在白底上的辨識度
+        self.ax.plot(xs, ys, color="#333333", linewidth=4.2, alpha=0.22, zorder=2)
+
+        norm = Normalize(vmin=0.0, vmax=vmax)
+        lc = LineCollection(segments, cmap="RdYlGn_r", norm=norm, linewidth=3.0, zorder=3)
+        lc.set_array(seg_scores)
+        self.ax.add_collection(lc)
+
+        # 標示單圈起點（綠色圓點）
+        self.ax.scatter(
+            xs[0],
+            ys[0],
+            color="#2ca02c",
+            edgecolors="white",
+            linewidths=1.2,
+            marker="o",
+            s=60,
+            zorder=5,
+            label="單圈起點",
+        )
+
+        # 標示 Top 異常熱點編號（最多 5 點避免擁擠）
+        for hs in result.hotspots[:5]:
+            if hs.score <= 0:
+                continue
+            self.ax.scatter(
+                hs.x,
+                hs.y,
+                facecolors="none",
+                edgecolors="#b30000",
+                linewidths=1.8,
+                s=95,
+                zorder=6,
+            )
+            self.ax.annotate(
+                f"#{hs.rank}",
+                (hs.x, hs.y),
+                textcoords="offset points",
+                xytext=(5, 5),
+                fontsize=8,
+                fontweight="bold",
+                color="#8b0000",
+                bbox=dict(facecolor="white", edgecolor="#d62728", alpha=0.85, boxstyle="round,pad=0.2"),
+                zorder=7,
+            )
+
+        x_label, y_label = get_coord_labels(x_col, y_col)
+        self.ax.set_xlabel(x_label, fontsize=10)
+        self.ax.set_ylabel(y_label, fontsize=10)
+        self.ax.set_title(
+            f"異常殘差熱圖 ({result.model_type.upper()} / {result.target_channel}) | "
+            f"{result.target_label} vs 基準 {result.baseline_label}",
+            fontsize=8.5,
+            pad=8,
+        )
+        self.ax.grid(True, alpha=0.35)
+        self.ax.autoscale()
+        self.ax.set_aspect("equal", adjustable="datalim")
+
+        self.colorbar = self.figure.colorbar(lc, ax=self.ax, fraction=0.045, pad=0.03)
+        self.colorbar.set_label("異常分數 (σ)", fontsize=8)
+        self.colorbar.ax.tick_params(labelsize=7)
+        if result.threshold_sigma <= vmax:
+            self.colorbar.ax.axhline(result.threshold_sigma, color="black", linestyle="--", linewidth=1.2)
+
+        self._save_home_limits()
+        self.canvas.draw()
+        return True
+
     def render_selected_laps(self) -> None:
         """繪製多個已勾選單圈（Run）的重疊 2D 軌跡。"""
+        self._remove_colorbar()
         self.ax.clear()
         self.track_points = []
         self.start_point_marker = None
@@ -172,6 +306,119 @@ class TrackPlot(QObject):
         self._save_home_limits()
         self.canvas.draw()
 
+    def render_anomaly_heatmap(self) -> bool:
+        """繪製單圈基準學習後的 2D 軌跡異常殘差熱圖（LineCollection + 色條 + Top 熱點標記）。"""
+        self._remove_colorbar()
+        self.ax.clear()
+        self.track_points = []
+        self.start_point_marker = None
+
+        result = self.store.anomaly_result
+        if result is None:
+            self.canvas.draw()
+            return False
+
+        df = result.target_df
+        coords = detect_coord_columns(df)
+        if coords is None:
+            self.ax.set_title("無有效座標欄位可繪製異常熱圖", fontsize=9)
+            self.canvas.draw()
+            return False
+
+        x_col, y_col = coords
+        valid_mask = df[x_col].notna() & df[y_col].notna()
+        valid_df = df.loc[valid_mask]
+        valid_scores = result.scores[valid_mask.to_numpy()]
+
+        if len(valid_df) < 2:
+            self.ax.set_title("軌跡點數不足，無法繪製異常熱圖", fontsize=9)
+            self.canvas.draw()
+            return False
+
+        xs = valid_df[x_col].to_numpy(dtype=float)
+        ys = valid_df[y_col].to_numpy(dtype=float)
+        points = np.column_stack([xs, ys]).reshape(-1, 1, 2)
+        segments = np.concatenate([points[:-1], points[1:]], axis=1)
+        seg_scores = 0.5 * (valid_scores[:-1] + valid_scores[1:])
+
+        vmax = max(
+            result.threshold_sigma * 1.8,
+            float(np.percentile(seg_scores, 98)) if len(seg_scores) else 1.0,
+            1.0,
+        )
+
+        # 記錄未加色條前的座標軸位置，離開熱圖模式時精準還原
+        self._base_ax_pos = self.ax.get_position().frozen()
+
+        # 淡灰底線提升亮黃色段在白底上的辨識度
+        self.ax.plot(xs, ys, color="#333333", linewidth=4.2, alpha=0.22, zorder=2)
+
+        norm = Normalize(vmin=0.0, vmax=vmax)
+        lc = LineCollection(segments, cmap="RdYlGn_r", norm=norm, linewidth=3.0, zorder=3)
+        lc.set_array(seg_scores)
+        self.ax.add_collection(lc)
+
+        # 標示單圈起點（綠色圓點）
+        self.ax.scatter(
+            xs[0],
+            ys[0],
+            color="#2ca02c",
+            edgecolors="white",
+            linewidths=1.2,
+            marker="o",
+            s=60,
+            zorder=5,
+            label="單圈起點",
+        )
+
+        # 標示 Top 異常熱點編號（最多 5 點避免擁擠）
+        for hs in result.hotspots[:5]:
+            if hs.score <= 0:
+                continue
+            self.ax.scatter(
+                hs.x,
+                hs.y,
+                facecolors="none",
+                edgecolors="#b30000",
+                linewidths=1.8,
+                s=95,
+                zorder=6,
+            )
+            self.ax.annotate(
+                f"#{hs.rank}",
+                (hs.x, hs.y),
+                textcoords="offset points",
+                xytext=(5, 5),
+                fontsize=8,
+                fontweight="bold",
+                color="#8b0000",
+                bbox=dict(facecolor="white", edgecolor="#d62728", alpha=0.85, boxstyle="round,pad=0.2"),
+                zorder=7,
+            )
+
+        x_label, y_label = get_coord_labels(x_col, y_col)
+        self.ax.set_xlabel(x_label, fontsize=10)
+        self.ax.set_ylabel(y_label, fontsize=10)
+        self.ax.set_title(
+            f"異常殘差熱圖 ({result.model_type.upper()} / {result.target_channel}) | "
+            f"{result.target_label} vs 基準 {result.baseline_label}",
+            fontsize=8.5,
+            pad=8,
+        )
+        self.ax.grid(True, alpha=0.35)
+        self.ax.autoscale()
+        self.ax.set_aspect("equal", adjustable="datalim")
+
+        self.colorbar = self.figure.colorbar(lc, ax=self.ax, fraction=0.045, pad=0.03)
+        self.colorbar.set_label("異常分數 (σ)", fontsize=8)
+        self.colorbar.ax.tick_params(labelsize=7)
+        if result.threshold_sigma <= vmax:
+            self.colorbar.ax.axhline(result.threshold_sigma, color="black", linestyle="--", linewidth=1.2)
+
+        self._save_home_limits()
+        self.canvas.draw()
+        return True
+
     def draw_start_point_marker(self, index: int, redraw: bool = True) -> None:
         """在軌跡圖上繪製約 1cm 高的綠色虛線起點標記。"""
         self.clear_start_point_marker(redraw=False)
@@ -217,9 +464,12 @@ class TrackPlot(QObject):
             self.canvas.draw_idle()
 
     def highlight_index(self, index: int, dataset_idx: Optional[int] = None) -> None:
-        """在 2D 軌跡圖上繪製指定索引的高亮標記點（支援多檔與多單圈同步）。"""
+        """在 2D 軌跡圖上繪製指定索引的高亮標記點（支援多檔、多單圈與異常熱圖模式）。"""
+        is_anomaly = self.store.is_anomaly_mode
         is_lap = self.store.is_lap_mode
-        if is_lap:
+        if is_anomaly and self.store.anomaly_result is not None:
+            source_dfs = [self.store.anomaly_result.target_df]
+        elif is_lap:
             source_dfs = self.store.selected_lap_dfs
         elif self.store.has_data:
             if dataset_idx is not None and 0 <= dataset_idx < len(self.store.active_datasets):
@@ -246,7 +496,17 @@ class TrackPlot(QObject):
             x_val = df[x_col].iloc[index]
             y_val = df[y_col].iloc[index]
 
-            if len(valid_entries) > 1 and is_lap and i < len(self.store.selected_items):
+            if is_anomaly:
+                pt = self.ax.scatter(
+                    x_val,
+                    y_val,
+                    color="#00e5ff",
+                    edgecolors="black",
+                    linewidths=2.0,
+                    s=130,
+                    zorder=8,
+                )
+            elif len(valid_entries) > 1 and is_lap and i < len(self.store.selected_items):
                 range_id = int(self.store.selected_items[i]["id"])
                 face_color = SERIES_COLORS[(range_id - 1) % len(SERIES_COLORS)]
                 pt = self.ax.scatter(
@@ -273,8 +533,14 @@ class TrackPlot(QObject):
             return
 
         click_x, click_y = float(event.xdata), float(event.ydata)
+        is_anomaly = self.store.is_anomaly_mode
         is_lap = self.store.is_lap_mode
-        source_dfs = self.store.selected_lap_dfs if is_lap else self.store.active_datasets
+        if is_anomaly and self.store.anomaly_result is not None:
+            source_dfs = [self.store.anomaly_result.target_df]
+        elif is_lap:
+            source_dfs = self.store.selected_lap_dfs
+        else:
+            source_dfs = self.store.active_datasets
 
         nearest_idx: Optional[int] = None
         matched_source_idx: int = 0
@@ -303,7 +569,11 @@ class TrackPlot(QObject):
         if self.is_setting_start_point:
             self.is_setting_start_point = False
             sync_index = nearest_idx
-            if is_lap and matched_source_idx < len(self.store.selected_items):
+            if is_anomaly and self.store.anomaly_result is not None:
+                lap = self.store.get_lap_by_id(self.store.anomaly_result.target_run_id)
+                if lap is not None:
+                    sync_index = nearest_idx + lap.start_index
+            elif is_lap and matched_source_idx < len(self.store.selected_items):
                 range_id = int(self.store.selected_items[matched_source_idx]["id"])
                 mapping = self.store.range_index_mapping.get(range_id)
                 if mapping is not None:
@@ -311,5 +581,5 @@ class TrackPlot(QObject):
             self.start_point_picked.emit(sync_index)
             return
 
-        dataset_idx = None if is_lap else matched_source_idx
+        dataset_idx = None if (is_lap or is_anomaly) else matched_source_idx
         self.point_clicked.emit(nearest_idx, dataset_idx)

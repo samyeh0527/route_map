@@ -155,6 +155,59 @@ class TimeSeriesPlot(QObject):
         self.figure.canvas.draw()
         return True
 
+    def render_anomaly_analysis(self) -> bool:
+        """繪製異常殘差分析視圖：實測曲線 + 基準模型預測虛線 + 異常區間紅底標記。"""
+        result = self.store.anomaly_result
+        if result is None:
+            return False
+
+        self._rebuild_axes()
+        df = result.target_df
+
+        # 找出連續超過異常門檻的區間，於三張子圖同步以淡紅色塊標記
+        above = result.scores >= result.threshold_sigma
+        spans: List[tuple] = []
+        in_span = False
+        span_start = 0
+        for idx, flag in enumerate(above):
+            if flag and not in_span:
+                span_start = idx
+                in_span = True
+            elif not flag and in_span:
+                spans.append((span_start, idx - 1))
+                in_span = False
+        if in_span:
+            spans.append((span_start, len(above) - 1))
+
+        for ax_key, col_name in SUBPLOT_SPECS:
+            ax = self.axes[ax_key]
+            if col_name in df.columns:
+                ax.plot(
+                    df.index,
+                    df[col_name],
+                    "-",
+                    linewidth=1.2,
+                    color="#1f77b4",
+                    label=f"實測 {result.target_label}",
+                )
+            if col_name in result.predictions:
+                ax.plot(
+                    df.index,
+                    result.predictions[col_name],
+                    "--",
+                    linewidth=1.1,
+                    color="#ff7f0e",
+                    alpha=0.85,
+                    label=f"基準預測 ({result.model_type.upper()})",
+                )
+            for s_idx, e_idx in spans:
+                ax.axvspan(s_idx, max(e_idx, s_idx + 1), color="#ff4d4f", alpha=0.18, zorder=1)
+            self._style_subplot(ax, col_name, legend_loc="upper right")
+
+        self.figure.tight_layout()
+        self.figure.canvas.draw()
+        return True
+
     def draw_start_point_line(self, index: int, redraw: bool = True) -> None:
         """在三個時序子圖上繪製綠色虛線起點標記。"""
         self.clear_start_point_line(redraw=False)
@@ -233,7 +286,9 @@ class TimeSeriesPlot(QObject):
         if not self.axes:
             return
 
-        if self.store.is_lap_mode:
+        if self.store.is_anomaly_mode and self.store.anomaly_result is not None:
+            target_dfs = [self.store.anomaly_result.target_df]
+        elif self.store.is_lap_mode:
             target_dfs = self.store.selected_lap_dfs
         elif self.store.has_data:
             if dataset_idx is not None and 0 <= dataset_idx < len(self.store.active_datasets):
@@ -274,10 +329,21 @@ class TimeSeriesPlot(QObject):
                 )
                 self.value_texts.append(value_text)
 
+            if self.store.is_anomaly_mode and self.store.anomaly_result is not None:
+                res = self.store.anomaly_result
+                score_val = float(res.scores[index]) if index < len(res.scores) else 0.0
+                if col_name in res.raw_residuals and index < len(res.raw_residuals[col_name]):
+                    err_val = float(res.raw_residuals[col_name][index])
+                    info_str = f"索引: {index} | 異常: {score_val:.2f}σ | 殘差: {err_val:.2f}"
+                else:
+                    info_str = f"索引: {index} | 異常: {score_val:.2f}σ"
+            else:
+                info_str = f"索引: {index}"
+
             index_text = ax.text(
                 0.02,
                 0.95,
-                f"索引: {index}",
+                info_str,
                 transform=ax.transAxes,
                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.8),
                 verticalalignment="top",

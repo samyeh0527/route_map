@@ -34,6 +34,7 @@ from core.lap_analyzer import LapRange, parse_range_description
 from core.telemetry_store import TelemetryStore
 from plot.timeseries_plot import TimeSeriesPlot
 from plot.track_plot import TrackPlot
+from ui.anomaly_dialog import AnomalyAnalysisDialog
 from ui.dsp_dialog import DspFilterDialog
 from ui.file_manager_dialog import FileManagerDialog
 from ui.overlay_widget import OverlayWidget
@@ -97,6 +98,7 @@ class MapViewer(QMainWindow):
         self.is_setting_start_point: bool = False
         self._file_dialog: Optional[FileManagerDialog] = None
         self._dsp_dialog: Optional[DspFilterDialog] = None
+        self._anomaly_dialog: Optional[AnomalyAnalysisDialog] = None
 
         # 建立 UI 元件與畫布
         self._init_ui()
@@ -115,6 +117,7 @@ class MapViewer(QMainWindow):
         self.set_start_button.clicked.connect(self.start_setting_start_point)
         self.update_button.clicked.connect(self.update_data_range)
         self.switch_lap_button.clicked.connect(self.switch_lap)
+        self.anomaly_button.clicked.connect(self.open_anomaly_dialog)
         self.dsp_filter_button.clicked.connect(self.open_dsp_dialog)
 
         # 掛載等待遮罩層（預設隱藏）
@@ -138,6 +141,7 @@ class MapViewer(QMainWindow):
         self.set_start_button = QPushButton("設定起點")
         self.update_button = QPushButton("更新圖表")
         self.switch_lap_button = QPushButton("繪製單圈與重製單圈")
+        self.anomaly_button = QPushButton("異常熱圖")
         self.dsp_filter_button = QPushButton("濾波")
 
         for btn in (
@@ -145,6 +149,7 @@ class MapViewer(QMainWindow):
             self.set_start_button,
             self.update_button,
             self.switch_lap_button,
+            self.anomaly_button,
         ):
             btn.setStyleSheet(PRIMARY_BUTTON_STYLE)
             top_button_layout.addWidget(btn)
@@ -456,6 +461,83 @@ class MapViewer(QMainWindow):
         except Exception as exc:
             logger.exception("切換單圈時出錯")
             QMessageBox.critical(self, "錯誤", f"切換單圈時出錯：{exc}")
+
+    # ------------------------------------------------------------------
+    # 單圈基準學習與 2D 異常殘差熱圖
+    # ------------------------------------------------------------------
+
+    def open_anomaly_dialog(self) -> None:
+        """開啟單圈基準學習與異常殘差熱圖設定／診斷視窗。"""
+        if not self.store.has_data:
+            QMessageBox.warning(self, "警告", "請先載入數據")
+            return
+        if not self.store.discovered_laps:
+            QMessageBox.warning(
+                self,
+                "提示",
+                "請先點選「設定起點」完成單圈探勘，再執行單圈基準學習與異常熱圖分析。",
+            )
+            return
+
+        lap_choices = [
+            (
+                lap.range_number,
+                f"{self.store.get_run_label(lap.range_number, file_idx=lap.file_index)} - "
+                f"{lap.duration_str} ({lap.data_count} 筆)",
+            )
+            for lap in self.store.discovered_laps
+        ]
+        default_pair = self.store.suggest_default_lap_pair()
+        default_base = default_pair[0] if default_pair else lap_choices[0][0]
+        default_target = default_pair[1] if default_pair else lap_choices[0][0]
+
+        if self._anomaly_dialog is not None:
+            self._anomaly_dialog.close()
+
+        self._anomaly_dialog = AnomalyAnalysisDialog(
+            lap_choices=lap_choices,
+            default_baseline_id=default_base,
+            default_target_id=default_target,
+            existing_result=self.store.anomaly_result,
+            parent=self,
+        )
+        self._anomaly_dialog.analysis_requested.connect(self.run_anomaly_analysis)
+        self._anomaly_dialog.hotspot_selected.connect(self._on_anomaly_hotspot_selected)
+        self._anomaly_dialog.exit_requested.connect(self.exit_anomaly_view)
+        self._anomaly_dialog.show()
+
+    def run_anomaly_analysis(self, params: dict) -> None:
+        """執行單圈基準模型訓練並同步渲染 3×1 預測對比圖與 2D 異常殘差熱圖。"""
+        if not self.store.discovered_laps:
+            QMessageBox.warning(self, "警告", "目前沒有已探勘的單圈資料")
+            return
+
+        self._show_overlay("單圈基準學習與 2D 異常熱圖計算中，請稍候...")
+        try:
+            result = self.store.run_lap_anomaly_analysis(**params)
+            self.timeseries_plot.render_anomaly_analysis()
+            self.track_plot.render_anomaly_heatmap()
+            if self._anomaly_dialog is not None:
+                self._anomaly_dialog.set_result(result)
+            if result.hotspots:
+                self._sync_highlight(result.hotspots[0].index, dataset_idx=None)
+        except Exception as exc:
+            logger.exception("執行單圈異常熱圖分析時出錯")
+            QMessageBox.critical(self, "分析錯誤", f"無法完成單圈基準學習與熱圖分析：\n{exc}")
+        finally:
+            self._hide_overlay()
+
+    def _on_anomaly_hotspot_selected(self, index: int) -> None:
+        if self.store.is_anomaly_mode:
+            self._sync_highlight(index, dataset_idx=None)
+
+    def exit_anomaly_view(self) -> None:
+        """離開異常熱圖模式並還原目前活躍資料的全域視圖。"""
+        if not self.store.has_data:
+            return
+        self.store.exit_anomaly_mode()
+        self.timeseries_plot.render_datasets()
+        self.track_plot.render_datasets()
 
     # ------------------------------------------------------------------
     # DSP 濾波
