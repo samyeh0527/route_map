@@ -142,6 +142,34 @@ class TestMapViewerIntegration(unittest.TestCase):
         self.viewer.apply_dsp_filter("WMA", 0)
         pd.testing.assert_frame_equal(self.viewer.store.active_datasets[0], self.df1)
 
+    def test_series_decomp_split_5x1_plot_and_restore(self):
+        self.viewer.confirm_merge_files([("file1.csv", self.df1)])
+
+        dialog = DspFilterDialog(current_filter_type="DECOMP_SPLIT", current_window_size=9)
+        dialog.filter_applied.connect(self.viewer.apply_dsp_filter)
+        dialog._on_confirm()
+
+        # SeriesDecomp 雙分離模式應自動切換為 5×1 子圖且不截斷長度
+        self.assertEqual(len(self.viewer.store.active_datasets[0]), len(self.df1))
+        self.assertEqual(len(self.viewer.timeseries_plot.axes), 5)
+        self.assertIn("r_scale1_trend", self.viewer.timeseries_plot.axes)
+        self.assertIn("r_scale1_seasonal", self.viewer.timeseries_plot.axes)
+
+        # 點擊任意子圖應在全部 5 張子圖與 2D 軌跡圖同步高亮
+        trend_ax = self.viewer.timeseries_plot.axes["r_scale1_trend"]
+        click_evt = types.SimpleNamespace(
+            inaxes=trend_ax, xdata=20.0, ydata=100.0, canvas=self.viewer.figure.canvas, button=1, name="button_press_event"
+        )
+        self.viewer.timeseries_plot._on_click(click_evt)
+        vlines = [art for art in self.viewer.timeseries_plot.crosshair_lines if hasattr(art, "get_xdata")]
+        self.assertEqual(len(vlines), 5)
+        self.assertEqual(len(self.viewer.track_plot.track_points), 1)
+
+        # 透過 window=0 還原原始資料與 3×1 視圖
+        self.viewer.apply_dsp_filter("DECOMP_SPLIT", 0)
+        self.assertEqual(len(self.viewer.timeseries_plot.axes), 3)
+        pd.testing.assert_frame_equal(self.viewer.store.active_datasets[0], self.df1)
+
     def test_anomaly_heatmap_workflow_and_bidirectional_sync(self):
         # 建立含 2 圈的長資料，並在第二圈注入高度異常
         df = _make_sample_df(n=201, n_laps=2, offset_x=0.0, speed_base=80.0)

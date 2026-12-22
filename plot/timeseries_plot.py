@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
+from core.dsp_filter import SEASONAL_SUFFIX, TREND_SUFFIX
 from core.telemetry_store import TelemetryStore
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,13 @@ SUBPLOT_SPECS = (
     ("speed", "G Speed"),
     ("r_scale1", "R Scale 1"),
     ("r_scale2", "R Scale 2"),
+)
+DECOMP_SPLIT_SPECS = (
+    ("speed", "G Speed"),
+    ("r_scale1_trend", f"R Scale 1{TREND_SUFFIX}"),
+    ("r_scale1_seasonal", f"R Scale 1{SEASONAL_SUFFIX}"),
+    ("r_scale2_trend", f"R Scale 2{TREND_SUFFIX}"),
+    ("r_scale2_seasonal", f"R Scale 2{SEASONAL_SUFFIX}"),
 )
 
 
@@ -41,6 +49,7 @@ class TimeSeriesPlot(QObject):
         self.figure = figure
         self.store = store
         self.axes: Dict[str, object] = {}
+        self._current_specs = SUBPLOT_SPECS
 
         # 視覺覆蓋層物件追蹤
         self.start_point_lines: List[object] = []
@@ -70,16 +79,32 @@ class TimeSeriesPlot(QObject):
         if enabled:
             self.is_dragging = False
 
-    def _rebuild_axes(self) -> None:
+    def _resolve_subplot_specs(self, datasets) -> tuple:
+        """依據目前是否處於 SeriesDecomp 雙分離模式決定 5×1 或 3×1 子圖結構。"""
+        if (
+            self.store.current_filter_type == "DECOMP_SPLIT"
+            and self.store.current_filter_window > 1
+            and any(
+                df is not None and f"R Scale 1{TREND_SUFFIX}" in df.columns
+                for df in datasets
+            )
+        ):
+            return DECOMP_SPLIT_SPECS
+        return SUBPLOT_SPECS
+
+    def _rebuild_axes(self, specs=None) -> None:
         self.clear_point_highlights()
         self.clear_start_point_line()
         self.range_highlights.clear()
         self.figure.clear()
 
-        gs = self.figure.add_gridspec(3, 1, height_ratios=[1, 1, 1], hspace=0)
+        active_specs = specs if specs is not None else SUBPLOT_SPECS
+        self._current_specs = active_specs
+        n_rows = len(active_specs)
+        gs = self.figure.add_gridspec(n_rows, 1, height_ratios=[1] * n_rows, hspace=0)
         self.axes = {
             ax_key: self.figure.add_subplot(gs[idx, 0])
-            for idx, (ax_key, _) in enumerate(SUBPLOT_SPECS)
+            for idx, (ax_key, _) in enumerate(active_specs)
         }
 
     def _style_subplot(self, ax, title: str, legend_loc: str = "upper right") -> None:
@@ -99,23 +124,40 @@ class TimeSeriesPlot(QObject):
             ax.legend(fontsize=8, loc=legend_loc)
 
     def render_datasets(self) -> None:
-        """繪製目前全域資料集（支援單檔或多檔合併對比）。"""
+        """繪製目前全域資料集（支援單檔、多檔合併對比與 SeriesDecomp 5×1 高低頻分離）。"""
         if not self.store.has_data:
             logger.warning("沒有有效資料可繪製主時序圖")
             return
 
-        self._rebuild_axes()
+        specs = self._resolve_subplot_specs(self.store.active_datasets)
+        self._rebuild_axes(specs)
 
-        for ax_key, col_name in SUBPLOT_SPECS:
+        for ax_key, col_name in specs:
             ax = self.axes[ax_key]
+            is_trend = col_name.endswith(TREND_SUFFIX)
+            is_seasonal = col_name.endswith(SEASONAL_SUFFIX)
+            raw_col = col_name[: -len(TREND_SUFFIX)] if is_trend else None
+
             for i, df in enumerate(self.store.active_datasets):
+                color = SERIES_COLORS[i % len(SERIES_COLORS)]
+                if is_trend and raw_col in df.columns:
+                    ax.plot(
+                        df.index,
+                        df[raw_col],
+                        color=color,
+                        alpha=0.25,
+                        linewidth=0.8,
+                    )
                 if col_name in df.columns:
                     ax.plot(
                         df.index,
                         df[col_name],
-                        color=SERIES_COLORS[i % len(SERIES_COLORS)],
+                        color=color,
+                        linewidth=1.3 if is_trend else 1.0,
                         label=self.store.get_file_name(i),
                     )
+            if is_seasonal:
+                ax.axhline(0.0, color="#666666", linestyle=":", linewidth=0.9, alpha=0.7)
             self._style_subplot(ax, col_name, legend_loc="upper right")
 
         self.figure.tight_layout()
@@ -130,9 +172,10 @@ class TimeSeriesPlot(QObject):
         if not self.store.is_lap_mode:
             return False
 
-        self._rebuild_axes()
+        specs = self._resolve_subplot_specs(self.store.selected_lap_dfs)
+        self._rebuild_axes(specs)
 
-        for ax_key, col_name in SUBPLOT_SPECS:
+        for ax_key, col_name in specs:
             ax = self.axes[ax_key]
             for idx, range_df in enumerate(self.store.selected_lap_dfs):
                 if col_name not in range_df.columns:
@@ -149,6 +192,8 @@ class TimeSeriesPlot(QObject):
                     color=line_color,
                     label=line_label,
                 )
+            if col_name.endswith(SEASONAL_SUFFIX):
+                ax.axhline(0.0, color="#666666", linestyle=":", linewidth=0.9, alpha=0.7)
             self._style_subplot(ax, col_name, legend_loc="upper left")
 
         self.figure.tight_layout()
@@ -304,7 +349,7 @@ class TimeSeriesPlot(QObject):
 
         self.clear_point_highlights(redraw=False)
 
-        for ax_key, col_name in SUBPLOT_SPECS:
+        for ax_key, col_name in self._current_specs:
             ax = self.axes.get(ax_key)
             if ax is None:
                 continue
